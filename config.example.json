@@ -1,0 +1,7 @@
+{
+  "image_type": "standard",
+  "ssh_public_key_file": "",
+  "ssh_private_key_file": "",
+  "notification_topic_id": "",
+  "notification_email": ""
+}

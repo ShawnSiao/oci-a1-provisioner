@@ -1,0 +1,13 @@
+/.local/
+/config.json
+/.venv/
+.oci/
+__pycache__/
+*.pyc
+*.log
+*.pem
+*.key
+*.ppk
+id_rsa
+id_ecdsa
+id_ed25519
