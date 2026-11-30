@@ -1,4 +1,9 @@
 {
+  "oci_profile": "TOKYO",
+  "region": "ap-tokyo-1",
+  "availability_domain": "",
+  "vcn_name": "tokyo-vcn",
+  "subnet_name": "tokyo-public",
   "image_type": "standard",
   "ssh_public_key_file": "",
   "ssh_private_key_file": "",

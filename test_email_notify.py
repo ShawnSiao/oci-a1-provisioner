@@ -27,7 +27,7 @@ class NotificationTests(unittest.TestCase):
                       protocol="EMAIL", lifecycle_state="ACTIVE")
         self.client = Mock()
         self.subscriptions = [self.sub]
-        self.gateway = NS(oci=oci, tenancy_id="fake-tenancy")
+        self.gateway = NS(oci=oci, tenancy_id="fake-tenancy", region="ap-osaka-1")
         self.gateway._pages = lambda *_args, **_kwargs: iter(self.subscriptions)
         self.gateway._call = lambda method, *args, **kwargs: method(*args, **kwargs)
         self.notifier = EmailNotifier.__new__(EmailNotifier)
@@ -71,6 +71,7 @@ class NotificationTests(unittest.TestCase):
         self.assertTrue(json.loads(self.path.read_text(encoding="utf-8"))["sent"])
         message = self.client.publish_message.call_args.args[1]
         self.assertIn("RUNNING", message.body)
+        self.assertIn("ap-osaka-1", message.title)
         self.assertIn("SSH 验证未通过", message.body)
         self.assertNotIn(self.address, message.body)
         self.notifier.publish("ssh_failed")
@@ -117,6 +118,7 @@ class NotificationTests(unittest.TestCase):
 
         class FakeGateway:
             tenancy_id = "fake-tenancy"
+            region = "ap-tokyo-1"
 
             def __init__(self):
                 self.oci = oci

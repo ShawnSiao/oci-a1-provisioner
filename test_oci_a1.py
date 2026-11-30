@@ -65,8 +65,75 @@ class RetryWaitTests(unittest.TestCase):
             self.assertEqual(oci_a1._wait_seconds(Event("unknown_result", 180), now), 300)
             self.assertEqual(oci_a1._wait_seconds(Event("instance_starting", 20), now), 20)
 
+    def test_non_tokyo_region_keeps_normal_wait_inside_tokyo_window(self):
+        now = datetime(2026, 11, 29, 19, 30, tzinfo=timezone.utc)
+        with patch.object(oci_a1.random, "randint", side_effect=lambda lower, upper: lower):
+            self.assertEqual(oci_a1._wait_seconds(Event("out_of_capacity", 180), now, region="ap-osaka-1"), 180)
+
 
 class AdapterTests(unittest.TestCase):
+    def test_prepare_uses_profile_to_check_subscription_and_selected_region_for_clients(self):
+        sdk = Mock()
+        sdk.config.from_file.return_value = {"region": "ap-tokyo-1", "tenancy": "fake-tenancy"}
+        sdk.identity.IdentityClient.return_value.list_region_subscriptions.return_value = NS(
+            data=[NS(region_name="ap-osaka-1", status="READY")])
+        with patch.dict(sys.modules, {"oci": sdk}), patch.object(oci_a1, "_oracle_no_proxy"):
+            gateway = OCIGateway("DEFAULT", "ap-osaka-1", check_subscription=True)
+            oci_a1.EmailNotifier(gateway, "unused.json")
+        self.assertEqual(sdk.config.from_file.call_args.args[1], "DEFAULT")
+        self.assertEqual(sdk.identity.IdentityClient.call_args_list[0].args[0]["region"], "ap-tokyo-1")
+        for factory in (sdk.identity.IdentityClient, sdk.core.ComputeClient, sdk.core.VirtualNetworkClient,
+                        sdk.core.BlockstorageClient, sdk.work_requests.WorkRequestClient,
+                        sdk.ons.NotificationDataPlaneClient):
+            self.assertEqual(factory.call_args.args[0]["region"], "ap-osaka-1")
+
+    def test_prepare_stops_if_region_subscription_is_not_ready(self):
+        sdk = Mock()
+        sdk.config.from_file.return_value = {"region": "ap-tokyo-1", "tenancy": "fake-tenancy"}
+        sdk.identity.IdentityClient.return_value.list_region_subscriptions.return_value = NS(
+            data=[NS(region_name="ap-osaka-1", status="IN_PROGRESS")])
+        with patch.dict(sys.modules, {"oci": sdk}), patch.object(oci_a1, "_oracle_no_proxy"):
+            with self.assertRaisesRegex(SetupError, "没有已就绪的订阅"):
+                OCIGateway("DEFAULT", "ap-osaka-1", check_subscription=True)
+        sdk.core.ComputeClient.assert_not_called()
+
+    def test_availability_domain_resolves_short_selection_and_requires_a_choice_for_multiple_ads(self):
+        gateway = fake_gateway()
+        list_domains = gateway.identity.list_availability_domains
+        list_domains.return_value = NS(data=[NS(name="example:PHX-AD-1")], headers={})
+        self.assertEqual(gateway._availability_domain(""), "example:PHX-AD-1")
+        list_domains.return_value.data.append(NS(name="example:PHX-AD-2"))
+        with self.assertRaisesRegex(SetupError, "PHX-AD-2"):
+            gateway._availability_domain("")
+        for selection in ("AD-2", "PHX-AD-2", "example:PHX-AD-2"):
+            with self.subTest(selection=selection):
+                self.assertEqual(gateway._availability_domain(selection), "example:PHX-AD-2")
+
+    def test_prepare_uses_selected_region_ad_and_image_config(self):
+        gateway = fake_gateway()
+        gateway.region, gateway.profile = "ap-osaka-1", "DEFAULT"
+        ad_name = "example:AP-OSAKA-1-AD-1"
+        gateway.identity.list_availability_domains.return_value = NS(data=[NS(name=ad_name)], headers={})
+        gateway.compute.list_shapes.return_value = NS(data=[NS(shape=oci_a1.SHAPE)], headers={})
+        gateway._image_id = Mock(return_value="osaka-image")
+        gateway._network_ids = Mock(return_value=("osaka-subnet", "192.0.2.1/32"))
+        gateway.find_conflicts = Mock(return_value=[])
+        cfg = {"availability_domain": "AD-1", "image_type": "standard", "vcn_name": "osaka-vcn",
+               "subnet_name": "osaka-public", "ssh_public_key_file": "a.pub", "ssh_private_key_file": "a"}
+        with patch.object(oci_a1, "verify_ssh_pair", return_value=("ssh-ed25519 fake-key", "a", "file")):
+            spec = gateway.prepare_spec(cfg, "fake-task")
+            self.assertEqual(spec["region"], "ap-osaka-1")
+            self.assertEqual(spec["oci_profile"], "DEFAULT")
+            self.assertEqual(spec["ad_name"], ad_name)
+            self.assertEqual(spec["subnet_id"], "osaka-subnet")
+            gateway._network_ids.assert_called_once_with("osaka-vcn", "osaka-public", ad_name)
+            gateway.compute.list_shapes.assert_called_with(
+                "fake-tenancy", availability_domain=ad_name, image_id="osaka-image", retry_strategy=gateway.no_retry)
+            gateway.compute.list_shapes.return_value.data = []
+            with self.assertRaisesRegex(SetupError, "不支持 VM.Standard.A1.Flex"):
+                gateway.prepare_spec(cfg, "fake-task")
+        gateway.compute.launch_instance.assert_not_called()
+
     def test_capacity_report_queries_the_target_shape_and_preserves_missing_count(self):
         gateway = fake_gateway()
         gateway.compute.create_compute_capacity_report.return_value = NS(
@@ -118,22 +185,29 @@ class AdapterTests(unittest.TestCase):
                   NS(id="deleted", lifecycle_state="DELETED")], headers={})
         self.assertEqual(gateway._compartments(), ["fake-tenancy", "active", "inactive"])
 
+    def test_existing_instance_scan_covers_the_region_without_an_ad_filter(self):
+        gateway = fake_gateway()
+        gateway._compartments = lambda: ["fake-tenancy"]
+        gateway.compute.list_instances.return_value = NS(data=[], headers={})
+        self.assertEqual(list(gateway._all_instances()), [])
+        gateway.compute.list_instances.assert_called_once_with("fake-tenancy", retry_strategy=gateway.no_retry)
+
     def test_finds_matching_instance_in_stopped_or_pending_states(self):
         gateway = fake_gateway()
         def vm(state, ocpus, memory, tags=None):
             return NS(id="fake-instance", freeform_tags=tags or {}, lifecycle_state=state,
                       shape="VM.Standard.A1.Flex", shape_config=NS(ocpus=ocpus, memory_in_gbs=memory))
-        gateway._all_instances = lambda _ad: iter([vm("TERMINATED", 4, 24), vm("STOPPED", 4, 24)])
+        gateway._all_instances = lambda: iter([vm("TERMINATED", 4, 24), vm("STOPPED", 4, 24)])
         self.assertEqual(gateway.find_conflicts(launch_spec(), "fake-task"), ["fake-instance"])
-        gateway._all_instances = lambda _ad: iter([vm("TERMINATED", 4, 24, {TASK_TAG: "fake-task"})])
+        gateway._all_instances = lambda: iter([vm("TERMINATED", 4, 24, {TASK_TAG: "fake-task"})])
         self.assertEqual(gateway.find_conflicts(launch_spec(), "fake-task"), ["fake-instance"])
-        gateway._all_instances = lambda _ad: iter([vm("PROVISIONING", 2, 12)])
+        gateway._all_instances = lambda: iter([vm("PROVISIONING", 2, 12)])
         self.assertEqual(gateway.find_conflicts(launch_spec(), "fake-task"), [])
 
     def test_unknown_existing_a1_shape_halts_the_engine(self):
         gateway = fake_gateway()
-        gateway._all_instances = lambda _ad: iter([NS(id="fake", freeform_tags={}, lifecycle_state="RUNNING",
-                                                     shape="VM.Standard.A1.Flex", shape_config=None)])
+        gateway._all_instances = lambda: iter([NS(id="fake", freeform_tags={}, lifecycle_state="RUNNING",
+                                                  shape="VM.Standard.A1.Flex", shape_config=None)])
         with tempfile.TemporaryDirectory(prefix="oci-a1-test-") as tmp:
             store = StateStore(Path(tmp) / "state.json")
             store.save(new_state(launch_spec(), "fake-task"))
@@ -150,7 +224,7 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(gateway._image_id("standard"), "standard")
         self.assertEqual(gateway._image_id("minimal"), "minimal")
 
-    def test_standard_image_is_default_when_config_omits_it(self):
+    def test_existing_config_keeps_tokyo_and_standard_image_defaults(self):
         with tempfile.TemporaryDirectory(prefix="oci-a1-test-") as tmp:
             path = Path(tmp) / "config.json"
             path.write_text(json.dumps({
@@ -159,7 +233,11 @@ class AdapterTests(unittest.TestCase):
                 "notification_topic_id": "fake-topic",
                 "notification_email": "owner@example.test",
             }), encoding="utf-8")
-            self.assertEqual(load_config(path)["image_type"], "standard")
+            cfg = load_config(path)
+            self.assertEqual(cfg["image_type"], "standard")
+            self.assertEqual(cfg["region"], "ap-tokyo-1")
+            self.assertEqual(cfg["oci_profile"], "TOKYO")
+            self.assertEqual(cfg["availability_domain"], "")
 
     def test_encrypted_key_requires_matching_loaded_agent_identity(self):
         with tempfile.TemporaryDirectory(prefix="oci-a1-test-") as tmp:
@@ -182,7 +260,8 @@ class AdapterTests(unittest.TestCase):
         response = lambda data: NS(data=data, headers={})
         gateway.network.list_vcns.return_value = response([NS(id="vcn", display_name="tokyo-vcn", lifecycle_state="AVAILABLE")])
         subnet = NS(id="subnet", display_name="tokyo-public", lifecycle_state="AVAILABLE",
-                    prohibit_public_ip_on_vnic=False, route_table_id="route", security_list_ids=["security-list"])
+                    availability_domain=None, prohibit_public_ip_on_vnic=False,
+                    route_table_id="route", security_list_ids=["security-list"])
         gateway.network.list_subnets.return_value = response([subnet])
         rule = NS(destination="0.0.0.0/0", destination_type="CIDR_BLOCK", network_entity_id="ocid1.internetgateway.fake")
         gateway.network.get_route_table.return_value = response(NS(route_rules=[rule]))
@@ -190,10 +269,15 @@ class AdapterTests(unittest.TestCase):
         ingress = NS(protocol="6", tcp_options=NS(destination_port_range=NS(min=22, max=22)),
                      source_type="CIDR_BLOCK", source="192.0.2.1/32")
         gateway.network.get_security_list.return_value = response(NS(ingress_security_rules=[ingress]))
-        self.assertEqual(gateway._network_ids(), ("subnet", "192.0.2.1/32"))
+        network = ("tokyo-vcn", "tokyo-public", "example:AP-TOKYO-1-AD-1")
+        self.assertEqual(gateway._network_ids(*network), ("subnet", "192.0.2.1/32"))
+        subnet.availability_domain = "example:DIFFERENT-AD-1"
+        with self.assertRaisesRegex(SetupError, "可用域不匹配"):
+            gateway._network_ids(*network)
+        subnet.availability_domain = None
         ingress.source = "0.0.0.0/0"
         with self.assertRaises(SetupError):
-            gateway._network_ids()
+            gateway._network_ids(*network)
 
     def test_changed_ssh_source_stops_before_creating(self):
         gateway = fake_gateway()
@@ -308,10 +392,11 @@ class LocalSafetyTests(unittest.TestCase):
             StateStore(state_file).save(state)
             fake, notifier = FakeGateway(), Mock()
             with patch.object(oci_a1, "LOCAL_DIR", root), patch.object(oci_a1, "STATE_FILE", state_file), \
-                    patch.object(oci_a1, "ensure_local_dir"), patch.object(oci_a1, "OCIGateway", return_value=fake), \
+                    patch.object(oci_a1, "ensure_local_dir"), patch.object(oci_a1, "OCIGateway", return_value=fake) as gateway_factory, \
                     patch.object(oci_a1, "EmailNotifier", return_value=notifier), patch.object(oci_a1, "KeepAwake"), \
                     patch.object(oci_a1.time, "sleep"), patch("sys.stdout", new_callable=io.StringIO):
                 self.assertEqual(oci_a1.main(["run"]), 0)
+                gateway_factory.assert_called_once_with("TOKYO", "ap-tokyo-1")
             saved = StateStore(state_file).load()
             self.assertEqual(saved["phase"], "done")
             self.assertTrue(saved["ever_running"])
@@ -321,21 +406,24 @@ class LocalSafetyTests(unittest.TestCase):
             notifier.verify.assert_called_once()
             notifier.publish.assert_any_call(task_id=saved["task_id"])
 
-    def test_complete_command_flow_with_lost_response_uses_only_fake_oci(self):
+    def test_selected_region_is_preserved_after_lost_response_and_config_edit(self):
         class FakeGateway:
             tenancy_id = "fake-tenancy"
             def __init__(self):
                 self.launch_tokens = []
+                self.launch_targets = []
                 self.instances = {}
-            def prepare_spec(self, _cfg, task_id):
+            def prepare_spec(self, cfg, task_id):
                 spec = launch_spec()
-                spec["task_id"] = task_id
+                spec.update(region=cfg["region"], oci_profile=cfg["oci_profile"],
+                            ad_name="example:PHX-AD-1", task_id=task_id)
                 return spec
             def find_conflicts(self, *_args):
                 return []
             def find_task_instances(self, *_args):
                 return []  # A newly created instance is temporarily invisible.
-            def launch(self, _spec, token):
+            def launch(self, spec, token):
+                self.launch_targets.append((spec["region"], spec["ad_name"]))
                 self.launch_tokens.append(token)
                 self.instances.setdefault(token, "fake-instance")
                 if len(self.launch_tokens) == 1:
@@ -347,23 +435,31 @@ class LocalSafetyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="oci-a1-test-") as tmp:
             root = Path(tmp)
             config = root / "config.json"
-            config.write_text(json.dumps({
+            settings = {
                 "ssh_public_key_file": "a.pub",
                 "ssh_private_key_file": "a",
                 "notification_topic_id": "fake-topic",
                 "notification_email": "owner@example.test",
-            }), encoding="utf-8")
+                "oci_profile": "DEFAULT",
+                "region": "US-PHOENIX-1",
+            }
+            config.write_text(json.dumps(settings), encoding="utf-8")
             fake = FakeGateway()
             notifier = Mock()
             with patch.object(oci_a1, "LOCAL_DIR", root), patch.object(oci_a1, "STATE_FILE", root / "state.json"), \
-                    patch.object(oci_a1, "ensure_local_dir"), patch.object(oci_a1, "OCIGateway", return_value=fake), \
+                    patch.object(oci_a1, "ensure_local_dir"), patch.object(oci_a1, "OCIGateway", return_value=fake) as gateway_factory, \
                     patch.object(oci_a1, "EmailNotifier", return_value=notifier), patch.object(oci_a1, "KeepAwake"), \
                     patch.object(oci_a1.time, "sleep"), patch("sys.stdout", new_callable=io.StringIO):
                 self.assertEqual(oci_a1.main(["prepare", "--config", str(config)]), 0)
+                gateway_factory.assert_called_once_with("DEFAULT", "us-phoenix-1", check_subscription=True)
                 notifier.configure.assert_called_once_with("fake-topic", "owner@example.test")
                 self.assertEqual(fake.launch_tokens, [])
-                self.assertEqual(oci_a1.main(["run"]), 0)
+                settings.update(region="ap-tokyo-1", oci_profile="TOKYO")
+                config.write_text(json.dumps(settings), encoding="utf-8")
+                self.assertEqual(oci_a1.main(["run", "--config", str(config)]), 0)
+                gateway_factory.assert_called_with("DEFAULT", "us-phoenix-1")
                 self.assertEqual(len(fake.launch_tokens), 2)
+                self.assertEqual(fake.launch_targets, [("us-phoenix-1", "example:PHX-AD-1")] * 2)
                 self.assertEqual(fake.launch_tokens[0], fake.launch_tokens[1])
                 self.assertEqual(len(fake.instances), 1)
                 self.assertEqual(StateStore(root / "state.json").load()["phase"], "done")

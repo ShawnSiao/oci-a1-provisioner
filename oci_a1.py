@@ -1,4 +1,4 @@
-"""One Tokyo A1 task. No OCI calls occur until prepare or run is requested."""
+"""OCI A1 Provisioner runs one instance-creation task in a selected region."""
 
 from __future__ import annotations
 
@@ -23,12 +23,13 @@ from pathlib import Path
 from a1_core import (Engine, Event, GuardError, ProviderError, StateError, StateStore,
                      _error_detail, _fatal, _retry_event, new_state)
 
-REGION = "ap-tokyo-1"
+DEFAULT_REGION = "ap-tokyo-1"
+DEFAULT_PROFILE = "TOKYO"
 BEIJING_TZ = timezone(timedelta(hours=8))
 SHAPE = "VM.Standard.A1.Flex"
-VCN_NAME = "tokyo-vcn"
-SUBNET_NAME = "tokyo-public"
-TASK_TAG = "tokyo_a1_task"
+DEFAULT_VCN_NAME = "tokyo-vcn"
+DEFAULT_SUBNET_NAME = "tokyo-public"
+TASK_TAG = "tokyo_a1_task"  # Keep recognizing instances from earlier tasks.
 LOCAL_DIR = Path(__file__).resolve().parent / ".local"
 STATE_FILE = LOCAL_DIR / "state.json"
 CONFIG_FILE = Path(__file__).resolve().parent / "config.json"
@@ -194,6 +195,19 @@ def load_config(path: Path) -> dict:
         if not isinstance(value, str) or not value.strip():
             raise SetupError(f"配置文件缺少 {key}")
         cfg[key] = value.strip()
+    for key, default in (
+        ("oci_profile", DEFAULT_PROFILE), ("region", DEFAULT_REGION),
+        ("vcn_name", DEFAULT_VCN_NAME), ("subnet_name", DEFAULT_SUBNET_NAME),
+    ):
+        value = cfg.get(key, default)
+        if not isinstance(value, str) or not value.strip():
+            raise SetupError(f"{key} 必须是非空字符串")
+        cfg[key] = value.strip()
+    cfg["region"] = cfg["region"].lower()
+    availability_domain = cfg.get("availability_domain", "")
+    if not isinstance(availability_domain, str):
+        raise SetupError("availability_domain 必须是字符串")
+    cfg["availability_domain"] = availability_domain.strip()
     cfg.setdefault("image_type", "standard")
     if cfg["image_type"] not in {"standard", "minimal"}:
         raise SetupError("镜像类型必须为 standard 或 minimal")
@@ -224,30 +238,40 @@ def _oracle_no_proxy() -> None:
 
 
 class OCIGateway:
-    def __init__(self):
+    def __init__(self, profile: str = DEFAULT_PROFILE, region: str = DEFAULT_REGION, *,
+                 check_subscription: bool = False):
+        if not isinstance(region, str) or not re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)+-\d+", region):
+            raise SetupError("region 必须使用完整的 OCI 区域 ID，例如 ap-tokyo-1")
         try:
             import oci
         except ImportError as exc:
             raise SetupError("当前 Python 环境没有 OCI SDK") from exc
         self.oci = oci
+        self.profile = profile
+        self.region = region
         _oracle_no_proxy()
         config_path = Path(os.path.expanduser("~/.oci/config"))
         try:
-            cfg = oci.config.from_file(str(config_path), "TOKYO")
+            cfg = oci.config.from_file(str(config_path), profile)
             oci.config.validate_config(cfg)
-            if cfg.get("region") != REGION:
-                raise SetupError("TOKYO profile 的区域不匹配")
             self.tenancy_id = cfg["tenancy"]
             self.no_retry = oci.retry.NoneRetryStrategy()
-            self.identity = oci.identity.IdentityClient(cfg, timeout=(10, 20), retry_strategy=self.no_retry)
-            self.compute = oci.core.ComputeClient(cfg, timeout=(10, 20), retry_strategy=self.no_retry)
-            self.network = oci.core.VirtualNetworkClient(cfg, timeout=(10, 20), retry_strategy=self.no_retry)
-            self.storage = oci.core.BlockstorageClient(cfg, timeout=(10, 20), retry_strategy=self.no_retry)
-            self.work = oci.work_requests.WorkRequestClient(cfg, timeout=(10, 20), retry_strategy=self.no_retry)
-        except SetupError:
+            options = {"timeout": (10, 20), "retry_strategy": self.no_retry}
+            if check_subscription:
+                profile_identity = oci.identity.IdentityClient(cfg, **options)
+                subscriptions = self._call(profile_identity.list_region_subscriptions, self.tenancy_id).data
+                if not any(item.region_name == region and item.status == "READY" for item in subscriptions):
+                    raise SetupError("租户在目标区域没有已就绪的订阅")
+            self.config = {**cfg, "region": region}
+            self.identity = oci.identity.IdentityClient(self.config, **options)
+            self.compute = oci.core.ComputeClient(self.config, **options)
+            self.network = oci.core.VirtualNetworkClient(self.config, **options)
+            self.storage = oci.core.BlockstorageClient(self.config, **options)
+            self.work = oci.work_requests.WorkRequestClient(self.config, **options)
+        except (SetupError, ProviderError):
             raise
         except Exception as exc:
-            raise SetupError("无法使用 TOKYO profile 初始化 OCI 客户端") from exc
+            raise SetupError("无法使用指定的 OCI profile 初始化客户端") from exc
 
     def _call(self, method, *args, **kwargs):
         try:
@@ -272,10 +296,9 @@ class OCIGateway:
                                access_level="ANY", compartment_id_in_subtree=True)
         return [self.tenancy_id] + [x.id for x in children if x.lifecycle_state != "DELETED"]
 
-    def _all_instances(self, ad_name: str):
+    def _all_instances(self):
         for compartment in self._compartments():
-            yield from self._pages(self.compute.list_instances, compartment,
-                                   availability_domain=ad_name)
+            yield from self._pages(self.compute.list_instances, compartment)
 
     def find_conflicts(self, spec, task_id):
         if "ssh_public_key_file" in spec:
@@ -288,7 +311,7 @@ class OCIGateway:
             if self._validate_subnet(subnet) != spec["ssh_source_cidr"]:
                 raise SetupError("SSH 来源规则发生变化")
         conflicts = []
-        for instance in self._all_instances(spec["ad_name"]):
+        for instance in self._all_instances():
             tags = instance.freeform_tags or {}
             if tags.get(TASK_TAG) == task_id:
                 conflicts.append(instance.id)
@@ -329,21 +352,23 @@ class OCIGateway:
         return {"checked_at": datetime.now().astimezone().isoformat(timespec="seconds"),
                 "status": status, "available_count": count}
 
-    def _network_ids(self):
+    def _network_ids(self, vcn_name: str, subnet_name: str, ad_name: str):
         compartments = self._compartments()
         vcns = []
         for compartment in compartments:
             vcns.extend(x for x in self._pages(self.network.list_vcns, compartment)
-                        if x.display_name == VCN_NAME and x.lifecycle_state == "AVAILABLE")
+                        if x.display_name == vcn_name and x.lifecycle_state == "AVAILABLE")
         if len(vcns) != 1:
-            raise SetupError("未找到唯一的 tokyo-vcn")
+            raise SetupError("未找到唯一的可用 VCN，请核对 vcn_name")
         subnets = []
         for compartment in compartments:
             subnets.extend(x for x in self._pages(self.network.list_subnets, compartment, vcn_id=vcns[0].id)
-                           if x.display_name == SUBNET_NAME and x.lifecycle_state == "AVAILABLE")
+                           if x.display_name == subnet_name and x.lifecycle_state == "AVAILABLE")
         if len(subnets) != 1 or subnets[0].prohibit_public_ip_on_vnic:
-            raise SetupError("未找到唯一的 tokyo-public 公网子网")
+            raise SetupError("未找到唯一的公网子网，请核对 subnet_name")
         subnet = subnets[0]
+        if subnet.availability_domain and subnet.availability_domain != ad_name:
+            raise SetupError("公网子网与所选可用域不匹配")
         return subnet.id, self._validate_subnet(subnet)
 
     def _validate_subnet(self, subnet):
@@ -390,22 +415,45 @@ class OCIGateway:
                 return image.id
         raise SetupError("没有找到匹配 A1 的 Ubuntu 24.04 ARM 官方镜像")
 
+    def _availability_domain(self, selection: str) -> str:
+        names = [ad.name for ad in self._pages(self.identity.list_availability_domains, self.tenancy_id)]
+        if not names:
+            raise SetupError("目标区域没有可查询的可用域")
+        matches = names
+        if selection:
+            wanted = selection.upper()
+            short = re.fullmatch(r"AD-\d+", wanted)
+            matches = [
+                name for name in names
+                if wanted in (name.upper(), name.rsplit(":", 1)[-1].upper())
+                or (short and name.upper().endswith(f"-{wanted}"))
+            ]
+        if len(matches) == 1:
+            return matches[0]
+        choices = "、".join(name.rsplit(":", 1)[-1] for name in names)
+        raise SetupError(f"请通过 availability_domain 指定唯一可用域。可选项为 {choices}")
+
     def prepare_spec(self, cfg: dict, task_id: str):
         public_key, identity_file, ssh_mode = verify_ssh_pair(cfg["ssh_public_key_file"], cfg["ssh_private_key_file"])
-        ads = list(self._pages(self.identity.list_availability_domains, self.tenancy_id))
-        if len(ads) != 1 or not ads[0].name.endswith(":AP-TOKYO-1-AD-1"):
-            raise SetupError("TOKYO profile 的可用域不符合预期")
-        subnet_id, ssh_source_cidr = self._network_ids()
+        ad_name = self._availability_domain(cfg["availability_domain"])
+        image_id = self._image_id(cfg["image_type"])
+        shapes = self._pages(self.compute.list_shapes, self.tenancy_id,
+                             availability_domain=ad_name, image_id=image_id)
+        if not any(shape.shape == SHAPE for shape in shapes):
+            raise SetupError("所选可用域和镜像组合不支持 VM.Standard.A1.Flex")
+        subnet_id, ssh_source_cidr = self._network_ids(cfg["vcn_name"], cfg["subnet_name"], ad_name)
         spec = {
-            "region": REGION, "tenancy_id": self.tenancy_id, "compartment_id": self.tenancy_id,
-            "ad_name": ads[0].name, "shape": SHAPE, "ocpus": 4, "memory_gb": 24,
+            "region": self.region, "oci_profile": self.profile,
+            "tenancy_id": self.tenancy_id, "compartment_id": self.tenancy_id,
+            "ad_name": ad_name, "shape": SHAPE, "ocpus": 4, "memory_gb": 24,
             "boot_gb": 50, "subnet_id": subnet_id, "ssh_source_cidr": ssh_source_cidr,
-            "image_id": self._image_id(cfg["image_type"]),
+            "image_id": image_id,
             "ssh_public_key": public_key,
             "ssh_public_key_file": str(Path(os.path.expanduser(cfg["ssh_public_key_file"])).resolve()),
             "ssh_private_key_file": str(Path(os.path.expanduser(cfg["ssh_private_key_file"])).resolve()),
             "ssh_identity_file": identity_file, "ssh_mode": ssh_mode,
-            "display_name": "tokyo-a1", "task_id": task_id,
+            "display_name": "tokyo-a1" if self.region == DEFAULT_REGION else f"{self.region}-a1",
+            "task_id": task_id,
         }
         if self.find_conflicts(spec, task_id):
             raise SetupError("已发现同规格实例，未准备新任务")
@@ -535,10 +583,8 @@ class EmailNotifier:
     def __init__(self, gateway, path):
         self.gateway = gateway
         self.path = Path(path)
-        config_path = Path(os.path.expanduser("~/.oci/config"))
-        cfg = gateway.oci.config.from_file(str(config_path), "TOKYO")
         self.client = gateway.oci.ons.NotificationDataPlaneClient(
-            cfg, timeout=(10, 20), retry_strategy=gateway.no_retry)
+            gateway.config, timeout=(10, 20), retry_strategy=gateway.no_retry)
 
     def _load(self):
         try:
@@ -653,8 +699,8 @@ class EmailNotifier:
         ssh_message = {"ssh_ok": "SSH 验证通过。", "ssh_failed": "SSH 验证未通过，请在本机检查。"}.get(
             ssh_result, "请在 OCI 控制台查看实例详情。")
         message = self.gateway.oci.ons.models.MessageDetails(
-            title="OCI 东京 A1 实例已运行",
-            body="东京实例已进入 RUNNING。创建请求规格：A1 4 OCPU / 24 GB。\n"
+            title=f"OCI {self.gateway.region} A1 实例已运行",
+            body=f"{self.gateway.region} 实例已进入 RUNNING。创建请求规格为 A1 4 OCPU / 24 GB。\n"
                  + ssh_message + "\n" + self._capacity_text(data, task_id))
         self.gateway._call(self.client.publish_message, data["topic_id"], message)
         data["sent"] = True
@@ -669,8 +715,8 @@ class EmailNotifier:
         failure_detail = _detail_text(detail)
         suffix = f"（{failure_detail}）" if failure_detail else ""
         message = self.gateway.oci.ons.models.MessageDetails(
-            title="OCI 东京 A1 创建失败或任务暂停",
-            body="东京 A1 4 OCPU / 24 GB 创建任务需要检查：" + reason + suffix + "。\n"
+            title=f"OCI {self.gateway.region} A1 创建失败或任务暂停",
+            body=f"{self.gateway.region} A1 4 OCPU / 24 GB 创建任务需要检查。" + reason + suffix + "。\n"
                  + self._capacity_text(data, task_id) + "\n请在 OCI 控制台查看实例和工作请求。")
         self.gateway._call(self.client.publish_message, data["topic_id"], message)
         attempt["failure_sent"] = True
@@ -752,10 +798,10 @@ def _write_event(kind: str, detail=None):
     print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {EVENTS.get(kind, '任务已暂停')}{suffix}", flush=True)
 
 
-def _wait_seconds(event: Event, now: datetime | None = None) -> int:
+def _wait_seconds(event: Event, now: datetime | None = None, *, region: str = DEFAULT_REGION) -> int:
     if event.rate_limited:
         return event.delay
-    if event.kind == "out_of_capacity":
+    if event.kind == "out_of_capacity" and region == DEFAULT_REGION:
         beijing = (now or datetime.now(timezone.utc)).astimezone(BEIJING_TZ)
         if beijing.hour == 3:
             shorter_wait = random.randint(120, 180)
@@ -765,9 +811,10 @@ def _wait_seconds(event: Event, now: datetime | None = None) -> int:
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="东京 A1 单实例任务；prepare 只读，run 会自动创建")
+    parser = argparse.ArgumentParser(
+        description="OCI A1 Provisioner 在选定区域创建一台 A1。prepare 只读检查，run 提交创建请求。")
     parser.add_argument("command", choices=("prepare", "run", "status"))
-    parser.add_argument("--config", type=Path, default=CONFIG_FILE)
+    parser.add_argument("--config", type=Path, default=CONFIG_FILE, help="prepare 读取的本机 JSON 配置")
     args = parser.parse_args(argv)
     store = StateStore(STATE_FILE)
     if args.command == "status":
@@ -785,6 +832,7 @@ def main(argv=None):
                 print("邮件通知：" + ("已提交" if email.get("sent") is True else "尚未提交"))
             except (OSError, ValueError, AttributeError):
                 print("邮件通知：状态无法读取")
+        print(f"区域：{state['spec'].get('region', '未知')}")
         return 0
     ensure_local_dir()
     with ProcessLock(LOCAL_DIR / "task.lock"):
@@ -792,7 +840,7 @@ def main(argv=None):
             if STATE_FILE.exists():
                 raise SetupError("已有任务状态；不会覆盖或重新初始化")
             cfg = load_config(args.config)
-            gateway = OCIGateway()
+            gateway = OCIGateway(cfg["oci_profile"], cfg["region"], check_subscription=True)
             task_id = str(uuid.uuid4())
             spec = gateway.prepare_spec(cfg, task_id)
             notifier = EmailNotifier(gateway, LOCAL_DIR / "email.json")
@@ -801,8 +849,10 @@ def main(argv=None):
             print("只读准备完成；尚未创建实例。")
             return 0
         state = store.load()
-        gateway = OCIGateway()
-        if state["spec"].get("tenancy_id") != gateway.tenancy_id or state["spec"].get("region") != REGION:
+        spec = state["spec"]
+        region = spec.get("region")
+        gateway = OCIGateway(spec.get("oci_profile", DEFAULT_PROFILE), region)
+        if spec.get("tenancy_id") != gateway.tenancy_id:
             raise SetupError("当前 OCI 账户与已准备任务不一致")
         notifier = EmailNotifier(gateway, LOCAL_DIR / "email.json")
         def on_running():
@@ -878,7 +928,7 @@ def main(argv=None):
                                 time.sleep(_retry_event("email_retry", exc, default_delay=300).delay)
                     return 0 if event.kind == "done" else 1
                 if event.delay:
-                    time.sleep(_wait_seconds(event))
+                    time.sleep(_wait_seconds(event, region=region))
 
 
 if __name__ == "__main__":
