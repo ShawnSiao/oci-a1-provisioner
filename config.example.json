@@ -1,12 +1,15 @@
 {
-  "oci_profile": "TOKYO",
-  "region": "ap-tokyo-1",
+  "oci_profile": "DEFAULT",
+  "region": "",
+  "billing_tier": "free",
+  "size": "2c12g",
   "availability_domain": "",
-  "vcn_name": "tokyo-vcn",
-  "subnet_name": "tokyo-public",
+  "compartment_id": "",
+  "subnet_id": "",
   "image_type": "standard",
-  "ssh_public_key_file": "",
+  "ssh_public_key_file": "~/.ssh/id_ed25519.pub",
   "ssh_private_key_file": "",
+  "ssh_source_cidr": "",
   "notification_topic_id": "",
   "notification_email": ""
 }

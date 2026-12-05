@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "oci-a1-provisioner"
+version = "0.2.0"
+description = "Monitor, provision and resize OCI Ampere A1 instances"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {file = "LICENSE"}
+dependencies = ["oci==2.193.0"]
+
+[project.scripts]
+oci-a1 = "a1_cli:main"
+
+[tool.setuptools]
+py-modules = ["a1_cli", "a1_core", "a1_billing", "a1_network", "oci_a1"]

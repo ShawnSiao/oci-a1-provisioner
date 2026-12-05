@@ -1,70 +1,99 @@
 # OCI A1 Provisioner
 
-在 Windows 上为 OCI 租户已订阅的区域创建 Ampere A1 实例。每次任务固定一个区域和一个可用域，目标是一台 `VM.Standard.A1.Flex`，规格为 4 OCPU、24 GB 内存和 50 GB 引导卷。默认使用 Ubuntu 24.04 ARM64 标准镜像，并分配临时公网 IPv4。
+oci-a1 是运行在 Windows、macOS 和 Linux 上的 OCI Ampere A1 命令行工具。它可以监控库存、创建实例，或对已有实例原地缩配。手动操作和 Agent 共用同一套命令。
 
-明确无容量时按间隔重试，创建响应丢失时在原区域核对并使用同一重试令牌恢复。通过 OCI Notifications 报告创建结果，通过 `status` 查看本机保存的任务状态。
+## 安装
 
-## 使用条件
+需要 Python 3.11 或更高版本，以及本机 ~/.oci/config 中可用的 OCI API profile。建机用本机 SSH 公钥。私钥仅用于可选的本机 SSH 验证。 [OCI SDK 配置文件](https://docs.oracle.com/en-us/iaas/Content/API/Concepts/sdkconfig.htm)
 
-- Windows、Python 3.11 和 Windows OpenSSH Client。加密的 SSH 私钥需要先载入 `ssh-agent`。
-- `~/.oci/config` 中有可用的 OCI profile。该身份需要能查询区域订阅和相关隔离区资源、创建目标实例并使用通知主题。 [OCI SDK 配置文件](https://docs.oracle.com/en-us/iaas/Content/API/Concepts/sdkconfig.htm)
-- 租户已订阅目标区域。区域内已有可用的 VCN 和公网子网，子网通过 Internet Gateway 出网，安全列表只允许当前出口 IPv4 的单一 `/32` 访问 SSH。 [OCI 区域订阅](https://docs.oracle.com/en-us/iaas/Content/Identity/Tasks/managingregions.htm)
-- 目标区域的根隔离区已有专用 OCI Notifications 主题，其中只有一个已确认的 `EMAIL` 订阅。 [OCI Notifications](https://docs.oracle.com/en-us/iaas/Content/Notification/Concepts/notificationoverview.htm)
-
-## 安装和配置
-
-~~~powershell
+~~~sh
 git clone https://github.com/ShawnSiao/oci-a1-provisioner.git
-Set-Location -LiteralPath oci-a1-provisioner
+cd oci-a1-provisioner
 python -m venv .venv
-$ociPython = '.\.venv\Scripts\python.exe'
-& $ociPython -m pip install -r requirements.txt
-Copy-Item -LiteralPath .\config.example.json -Destination .\config.json
 ~~~
 
-在本机的 `config.json` 中填写以下字段。模板以东京为例。OCI API 签名和 SSH 使用各自的密钥，密钥文件应存放在仓库目录之外。
-
-- `oci_profile` 填本机 OCI 配置的 profile 名称，默认 `TOKYO`。`region` 填目标区域 ID，例如 `ap-osaka-1`，默认 `ap-tokyo-1`。
-- `availability_domain` 可填 `AD-1`、不带租户前缀的可用域名或完整名称。区域只有一个可用域时可以留空。
-- `vcn_name` 和 `subnet_name` 填目标区域内已有的网络名称。示例值 `tokyo-vcn`、`tokyo-public` 对应东京的默认配置。
-- `ssh_public_key_file` 和 `ssh_private_key_file` 填一对本机 SSH 密钥的文件路径。JSON 路径可用正斜杠。
-- `notification_topic_id` 填目标区域专用通知主题的 ID，`notification_email` 填该主题已确认订阅的邮箱地址。
-- `image_type` 默认是 `standard`。需要 Ubuntu 24.04 Minimal ARM64 时可设为 `minimal`。
-
-## 预检和运行
+在 Windows PowerShell 中激活虚拟环境并安装。
 
 ~~~powershell
-& $ociPython -B -X utf8 oci_a1.py prepare
-& $ociPython -B -X utf8 oci_a1.py status
+.\.venv\Scripts\Activate.ps1
+python -m pip install .
 ~~~
 
-`prepare` 通过只读 OCI 请求检查区域订阅、可用域、机型与镜像、网络、邮件订阅和目标区域内已有的同规格实例。预检把区域、可用域和 OCI profile 写入本机的 `.local`，也可用 `prepare --config <文件>` 指定配置文件。`status` 只读本机状态并显示保存的区域。
+在 macOS 和 Linux 上使用以下命令。
 
-**`run` 会提交真实的 OCI 创建请求，所用资源可能产生费用。** 完成预检后，在 PowerShell 中启动。
-
-~~~powershell
-& $ociPython -B -X utf8 oci_a1.py run
+~~~sh
+source .venv/bin/activate
+python -m pip install .
 ~~~
 
-`run` 使用预检保存的区域、可用域和 OCI profile，在前台提交创建请求。配置文件中的改动在新任务预检时读取。明确无容量时通常间隔 3～5 分钟再尝试。东京任务在北京时间 03:00 至 04:00 之间、等待结束时间仍在该时段内时，使用 2～3 分钟的间隔。收到 HTTP 429 时至少等待 2 分钟，并遵循 OCI 给出的更长 `Retry-After`。
+## 预检
 
-## 恢复和通知
-
-- 用 `Ctrl+C` 停止前台任务。重启电脑后可用原目录的 `run` 恢复。保留 `.local` 中的任务状态和令牌，尤其是创建结果尚不明确时。
-- 同规格 A1 实例检查覆盖目标区域内当前身份可见的隔离区。本机进程锁保护单个脚本目录。开始另一个区域的任务前，先确认原请求结果，再到独立检出目录预检。
-- 创建结果不明时，先在原区域依任务标记查找实例。查找成功但尚未发现实例时，使用原参数和原令牌重试。令牌失效或达到恢复上限时暂停。 [OCI 重试令牌](https://docs.oracle.com/en-us/iaas/Content/API/Concepts/usingapi.htm#RetryToken)
-- 请求受理后跟踪该实例。实例在首次运行前终止时，只有核实创建工作请求属于已识别的配置阶段错误、关联引导卷均已终止，才会发起新的创建尝试。
-- 首次观察到 `RUNNING` 时提交成功邮件，随后验证实例规格、引导卷、网络和 SSH。用 `status` 查看检查结果。SSH 验证使用 `.local/known_hosts` 记录首次连接的主机密钥。
-- 结果邮件可包含请求受理后的容量快照。邮件提交状态表示 OCI 已接收通知请求，投递结果以收件箱为准。明确无容量的尝试仅记入程序输出。 [OCI 容量报告](https://docs.oracle.com/en-us/iaas/tools/oci-cli/latest/oci_cli_docs/cmdref/compute/compute-capacity-report/create.html)
-
-## 离线测试
-
-~~~powershell
-& $ociPython -B -X utf8 -m unittest
+~~~sh
+oci-a1 inspect --profile DEFAULT --json
 ~~~
 
-测试使用模拟 OCI 客户端和临时状态目录，覆盖区域与可用域选择、创建响应超时、重试令牌复用、重复创建保护、网络预检和邮件订阅。
+预检返回主区域、可用子网、已有 A1、可读取的用量和缺项。信息可由用户提供，也可由 Agent 通过这个命令或已登录的 OCI 控制台核对。选择区域时使用完整 ID，例如 ap-tokyo-1。省略区域时使用租户主区域。
 
-## 许可证
+常用配置可保存在本地 JSON 文件中，由 --config 读取。参数优先于配置中的同名字段。参考 [配置示例](config.example.json) 和 [Agent 指南](AGENT_GUIDE.md)。
 
-[MIT](LICENSE)
+## 库存
+
+~~~sh
+oci-a1 capacity --profile DEFAULT --region ap-tokyo-1 --watch
+oci-a1 capacity --profile DEFAULT --region ap-tokyo-1 --size 2c12g --size 4c24g --json
+oci-a1 summary --region ap-tokyo-1 --since 2026-01-01
+~~~
+
+capacity 默认单次查询所选区域的各可用域，规格默认为 2C12G 和 4C24G。--watch 持续轮询，按 Ctrl+C 退出。结果写入本地 CSV，并生成北京时间的 Markdown 摘要。摘要列出见货时刻、规格、可用域和查询失败。容量报告反映采样时点。 [OCI 容量报告](https://docs.oracle.com/en-us/iaas/tools/oci-cli/latest/oci_cli_docs/cmdref/compute/compute-capacity-report/create.html)
+
+## 创建和缩配
+
+~~~sh
+oci-a1 prepare --profile DEFAULT --ssh-public-key ~/.ssh/id_ed25519.pub --ssh-source 192.0.2.14/32
+oci-a1 status --task-id TASK_ID --json
+oci-a1 run --task-id TASK_ID --billing-evidence ./billing-evidence.json --watch
+~~~
+
+将示例 SSH 来源替换成获准登录的真实 IPv4 /32。建机默认 2C12G，可用 --size 4c24g 或其他有效的 A1 规格覆盖。使用 OCI 提供的 Ubuntu 24.04 ARM64 平台镜像、50 GB 启动盘和临时公网 IPv4。已有单一合适子网时复用。需要建立网络时，预检展示专用 VCN、公网子网、互联网网关和 SSH 来源。--subnet-id 可用于选定已有子网。
+
+prepare 保存计划和任务编号。核对计划后，run 才能创建网络和实例。省略 --watch 执行一轮，下一轮可用同一任务编号继续。请求结果不确定时先在同一区域核对同一任务，复用原请求令牌。已有同规格实例计入额度。OCI Notifications 可选，配置专用主题和已确认邮箱即可。本地状态始终可查看。
+
+~~~sh
+oci-a1 resize --profile DEFAULT --region ap-tokyo-1 --instance-id INSTANCE_OCID --size 2c12g
+oci-a1 run --task-id RESIZE_TASK_ID --watch
+~~~
+
+resize 预检已有 4 OCPU A1 的实例 OCID、区域和目标规格，默认目标为 2C12G。确认后使用 run 提交原地缩配。运行中的实例可能重启。成功时会核对实例以目标规格回到 RUNNING。 [OCI 原地变配](https://docs.oracle.com/en-us/iaas/Content/Compute/Tasks/resizinginstances.htm)
+
+## 免费额度检查
+
+建机仅在租户主区域放行。默认使用 Free 档额度 1,500 OCPU 小时和 9,000 GB 小时。确认账号为 PAYG 后，可在预检指定 --billing-tier payg，使用 3,000 OCPU 小时和 18,000 GB 小时的共享额度。主区域的启动卷和块卷合计按 200 GB 核对。 [OCI 免费资源](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm) · [Oracle PAYG 价目表](https://www.oracle.com/cloud/price-list/)
+
+用量数据可能延迟 48 小时。用量依据可以提供本月至 as_of 的完整保守上界，或提供已记录用量和当前资源清单尚未覆盖的用量上界。后一种情况包括账单空档内已删除的资源或此前配置更高的实例。依据可由用户核对，也可由 Agent 从已登录的控制台读取。示例文件如下。
+
+~~~json
+{
+  "kind": "unmetered_extra",
+  "as_of": "2026-01-15T00:00:00Z",
+  "ocpu_hours": 0,
+  "gb_hours": 0
+}
+~~~
+
+执行前把时间和数量替换为现有证据。使用 month_upper_bound 时，两项数值代表自 UTC 月初至 as_of 的全部用量上界。核对已确认没有额外未入账用量时，也可使用 --confirm-no-extra-lag-usage 生成零值依据。工具还会核对可见的账号资源、用量和按月底及 31 天估算的占用。清单读不全或预计超过额度时，任务暂停在提交前。依据过期后可为同一任务提供新文件。 [OCI 用量数据延迟](https://docs.oracle.com/en-us/iaas/Content/Billing/Concepts/costanalysisoverview.htm)
+
+## 状态和兼容
+
+默认数据目录为 ~/.oci-a1，也可用 --data-dir 或 OCI_A1_HOME 指定。状态包含容量采样、计划、执行进度和恢复所需的请求令牌。每轮执行和重试都会追加到任务目录里的 attempts.jsonl，含北京时间、结果，以及可读取的失败原因。status 会给出日志路径。保留状态目录可续跑已有任务。
+
+旧版 oci_a1.py 仍支持已准备的任务和东京的 capacity --watch --resize-state ... --resize-instance-id ...。它沿用原有本地目录、启动参数和状态。新任务使用 oci-a1 入口和免费额度检查。
+
+## 测试
+
+~~~sh
+python -m unittest discover
+~~~
+
+离线测试使用模拟 OCI 客户端和临时状态目录。GitHub Actions 在 Windows、macOS 和 Linux 上执行安装及测试。
+
+[MIT 许可证](LICENSE)

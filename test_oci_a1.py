@@ -1,3 +1,4 @@
+import csv
 import json
 import io
 import os
@@ -69,6 +70,192 @@ class RetryWaitTests(unittest.TestCase):
         now = datetime(2026, 11, 29, 19, 30, tzinfo=timezone.utc)
         with patch.object(oci_a1.random, "randint", side_effect=lambda lower, upper: lower):
             self.assertEqual(oci_a1._wait_seconds(Event("out_of_capacity", 180), now, region="ap-osaka-1"), 180)
+
+    def test_capacity_poll_uses_the_same_wait_as_the_original_retry(self):
+        now = datetime(2026, 11, 29, 19, 30, tzinfo=timezone.utc)
+        with patch.object(oci_a1.random, "randint", side_effect=lambda lower, upper: lower):
+            self.assertEqual(oci_a1._wait_seconds(Event("capacity_poll", 180), now), 120)
+            self.assertEqual(oci_a1._wait_seconds(Event("capacity_poll", 180), now, region="ap-osaka-1"), 180)
+
+
+class CapacityCommandTests(unittest.TestCase):
+    def test_capacity_only_queries_the_small_size_and_writes_history_without_launch_state(self):
+        gateway = fake_gateway()
+        gateway.region, gateway.profile = "ap-tokyo-1", "TOKYO"
+        domain = launch_spec()["ad_name"]
+        gateway.identity.list_availability_domains.return_value = NS(data=[NS(name=domain)], headers={})
+        gateway.compute.create_compute_capacity_report.return_value = NS(data=NS(shape_availabilities=[
+            NS(instance_shape=oci_a1.SHAPE, instance_shape_config=NS(ocpus=2, memory_in_gbs=12),
+               availability_status="AVAILABLE", available_count=3),
+        ]))
+        with tempfile.TemporaryDirectory(prefix="oci-a1-capacity-") as tmp:
+            root = Path(tmp)
+            config = root / "capacity-input.json"
+            config.write_text(json.dumps({"region": "AP-TOKYO-1", "oci_profile": "TOKYO"}), encoding="utf-8")
+            with patch.object(oci_a1, "LOCAL_DIR", root), patch.object(oci_a1, "ensure_local_dir"), \
+                    patch.object(oci_a1, "OCIGateway", return_value=gateway) as gateway_factory, \
+                    patch.object(oci_a1, "StateStore") as state_store, patch("sys.stdout", new=io.StringIO()):
+                self.assertEqual(oci_a1.main(["capacity", "--config", str(config)]), 0)
+            state_store.assert_not_called()
+            gateway_factory.assert_called_once_with("TOKYO", "ap-tokyo-1", check_subscription=True)
+            with (root / "capacity.csv").open(encoding="utf-8", newline="") as log:
+                rows = list(csv.DictReader(log))
+        self.assertEqual([(row["ocpus"], row["memory_gb"], row["status"], row["available_count"]) for row in rows],
+                         [("2", "12", "AVAILABLE", "3")])
+        report = gateway.compute.create_compute_capacity_report
+        report.assert_called_once()
+        details = report.call_args.args[0]
+        self.assertEqual(details.availability_domain, domain)
+        self.assertEqual([(shape.instance_shape_config.ocpus, shape.instance_shape_config.memory_in_gbs)
+                          for shape in details.shape_availabilities], [(2, 12)])
+        gateway.compute.launch_instance.assert_not_called()
+        gateway.compute.update_instance.assert_not_called()
+
+    def test_watch_records_rate_limit_and_waits_before_retrying(self):
+        gateway = fake_gateway()
+        gateway.region, gateway.profile = "ap-tokyo-1", "TOKYO"
+        gateway.identity.list_availability_domains.return_value = NS(
+            data=[NS(name=launch_spec()["ad_name"]), NS(name="example:AP-TOKYO-1-AD-2")], headers={})
+        gateway.compute.create_compute_capacity_report.side_effect = oci.exceptions.ServiceError(
+            429, "TooManyRequests", {"retry-after": "540"}, "rate limited")
+        with tempfile.TemporaryDirectory(prefix="oci-a1-capacity-") as tmp:
+            root = Path(tmp)
+            with patch.object(oci_a1, "LOCAL_DIR", root), patch.object(oci_a1, "ensure_local_dir"), \
+                    patch.object(oci_a1, "CONFIG_FILE", root / "config.json"), \
+                    patch.object(oci_a1, "OCIGateway", return_value=gateway), \
+                    patch.object(oci_a1.time, "sleep", side_effect=KeyboardInterrupt) as sleep, \
+                    patch("sys.stdout", new=io.StringIO()):
+                with self.assertRaises(KeyboardInterrupt):
+                    oci_a1.main(["capacity", "--watch"])
+            sleep.assert_called_once_with(540)
+            with (root / "capacity.csv").open(encoding="utf-8", newline="") as log:
+                rows = list(csv.DictReader(log))
+        gateway.compute.create_compute_capacity_report.assert_called_once()
+        self.assertEqual([(row["status"], row["available_count"]) for row in rows],
+                         [("QUERY_FAILED", "")])
+
+
+class ResizeCommandTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="oci-a1-resize-")))
+        self.state_path = self.root / "saved-launch.json"
+        self.progress_path = self.root / "resize.jsonl"
+        self.spec = launch_spec()
+        state = new_state(self.spec, self.spec["task_id"])
+        state.update(phase="done", instance_id="fake-instance", ever_running=True)
+        StateStore(self.state_path).save(state)
+        self.gateway = fake_gateway()
+        self.gateway.region, self.gateway.profile = self.spec["region"], "TOKYO"
+        self.gateway.compute.get_instance.return_value = self.instance_response(oci_a1.ORIGINAL_SIZE)
+        self.gateway.compute.create_compute_capacity_report.return_value = NS(data=NS(shape_availabilities=[
+            NS(instance_shape=oci_a1.SHAPE, instance_shape_config=NS(ocpus=2, memory_in_gbs=12),
+               availability_status="AVAILABLE", available_count=None),
+        ]))
+        self.enterContext(patch.object(oci_a1, "LOCAL_DIR", self.root))
+        self.enterContext(patch.object(oci_a1, "ensure_local_dir"))
+        self.enterContext(patch.object(oci_a1, "OCIGateway", return_value=self.gateway))
+        self.enterContext(patch("sys.stdout", new=io.StringIO()))
+        self.sleep = self.enterContext(patch.object(oci_a1.time, "sleep"))
+        self.args = ["capacity", "--watch", "--resize-state", str(self.state_path)]
+
+    def instance_response(self, size, *, lifecycle="RUNNING", task_id="fake-task"):
+        return NS(headers={"etag": "current-version"}, data=NS(
+            id="fake-instance", shape=oci_a1.SHAPE, compartment_id=self.spec["compartment_id"],
+            availability_domain=self.spec["ad_name"], lifecycle_state=lifecycle,
+            freeform_tags={TASK_TAG: task_id}, shape_config=NS(ocpus=size[0], memory_in_gbs=size[1])))
+
+    def test_available_without_count_updates_only_the_bound_instance_and_verifies_running(self):
+        old = self.instance_response(oci_a1.ORIGINAL_SIZE)
+        self.gateway.compute.get_instance.side_effect = [
+            old, old, self.instance_response(oci_a1.CAPACITY_TARGET, lifecycle="STARTING"),
+            self.instance_response(oci_a1.CAPACITY_TARGET),
+        ]
+        update = self.gateway.compute.update_instance
+        update.return_value = NS(headers={"opc-work-request-id": "fake-work"})
+        self.gateway.work.get_work_request.side_effect = [
+            NS(data=NS(status="IN_PROGRESS")), NS(data=NS(status="SUCCEEDED")),
+        ]
+        original_state = self.state_path.read_bytes()
+        self.assertEqual(oci_a1.main(self.args), 0)
+        self.assertEqual(oci_a1.main(self.args), 0)
+        update.assert_called_once()
+        instance_id, details = update.call_args.args
+        self.assertEqual(instance_id, "fake-instance")
+        self.assertEqual(update.call_args.kwargs["if_match"], "current-version")
+        fields = {key: value for key, value in oci.util.to_dict(details).items() if value is not None}
+        fields["shape_config"] = {key: value for key, value in fields["shape_config"].items() if value is not None}
+        self.assertEqual(fields, {"shape_config": {"ocpus": 2, "memory_in_gbs": 12},
+                                  "update_operation_constraint": "ALLOW_DOWNTIME"})
+        self.assertEqual(self.state_path.read_bytes(), original_state)
+        self.gateway.compute.launch_instance.assert_not_called()
+        self.gateway.compute.terminate_instance.assert_not_called()
+
+    def test_lost_update_response_resumes_read_only_verification(self):
+        self.gateway.compute.update_instance.side_effect = TimeoutError("response lost")
+        self.sleep.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            oci_a1.main(self.args)
+        self.assertEqual(oci_a1._read_resize_progress(self.progress_path, "fake-task")["phase"], "pending")
+        self.gateway.compute.get_instance.return_value = self.instance_response(oci_a1.CAPACITY_TARGET)
+        self.assertEqual(oci_a1.main(self.args), 0)
+        self.gateway.compute.update_instance.assert_called_once()
+
+    def test_explicit_capacity_rejection_returns_to_monitoring(self):
+        old = self.instance_response(oci_a1.ORIGINAL_SIZE)
+        self.gateway.compute.get_instance.side_effect = [
+            old, old, old, self.instance_response(oci_a1.CAPACITY_TARGET),
+        ]
+        self.gateway.compute.update_instance.side_effect = [
+            oci.exceptions.ServiceError(500, "InternalError", {}, "Out of host capacity"),
+            NS(headers={}),
+        ]
+        self.assertEqual(oci_a1.main(self.args), 0)
+        self.assertEqual(self.gateway.compute.create_compute_capacity_report.call_count, 2)
+        self.assertEqual(self.gateway.compute.update_instance.call_count, 2)
+        phases = [json.loads(line)["phase"] for line in self.progress_path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(phases, ["pending", "retry", "pending", "pending", "done"])
+
+    def test_work_request_capacity_failure_can_retry_the_same_old_instance(self):
+        old = self.instance_response(oci_a1.ORIGINAL_SIZE)
+        self.gateway.compute.get_instance.side_effect = [
+            old, old, old, old, self.instance_response(oci_a1.CAPACITY_TARGET),
+        ]
+        self.gateway.compute.update_instance.side_effect = [
+            NS(headers={"opc-work-request-id": "failed-work"}), NS(headers={}),
+        ]
+        self.gateway.work.get_work_request.return_value = NS(data=NS(status="FAILED"))
+        self.gateway.work.list_work_request_errors.return_value = NS(
+            headers={}, data=[NS(code="InternalError", message="Out of host capacity")])
+        args = [*self.args, "--resize-instance-id", "fake-instance"]
+        self.assertEqual(oci_a1.main(args), 0)
+        self.assertEqual([call.args[0] for call in self.gateway.compute.update_instance.call_args_list],
+                         ["fake-instance", "fake-instance"])
+        rows = [json.loads(line) for line in self.progress_path.read_text(encoding="utf-8").splitlines()]
+        self.assertIn("out_of_capacity", [row.get("reason") for row in rows])
+        self.assertTrue(all(row["checked_at"].endswith("+08:00") for row in rows))
+
+    def test_wrong_explicit_instance_id_fails_before_any_oci_request(self):
+        with self.assertRaisesRegex(SetupError, "指定的实例 OCID"):
+            oci_a1.main([*self.args, "--resize-instance-id", "different-instance"])
+        self.gateway.compute.get_instance.assert_not_called()
+        self.gateway.compute.update_instance.assert_not_called()
+
+    def test_no_capacity_keeps_watching_without_an_update(self):
+        self.gateway.compute.create_compute_capacity_report.return_value.data.shape_availabilities[
+            0].availability_status = "OUT_OF_HOST_CAPACITY"
+        self.sleep.side_effect = KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            oci_a1.main(self.args)
+        self.gateway.compute.update_instance.assert_not_called()
+        self.assertFalse(self.progress_path.exists())
+
+    def test_different_task_tag_prevents_monitoring_and_updating_the_instance(self):
+        self.gateway.compute.get_instance.return_value = self.instance_response(
+            oci_a1.ORIGINAL_SIZE, task_id="different-task")
+        with self.assertRaisesRegex(SetupError, "缩配目标不匹配"):
+            oci_a1.main(self.args)
+        self.gateway.compute.create_compute_capacity_report.assert_not_called()
+        self.gateway.compute.update_instance.assert_not_called()
 
 
 class AdapterTests(unittest.TestCase):
@@ -169,6 +356,20 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(details.freeform_tags, {TASK_TAG: "fake-task"})
         self.assertEqual(details.metadata, {"ssh_authorized_keys": "ssh-ed25519 fake-public-key"})
         self.assertEqual(gateway.compute.launch_instance.call_count, 1)
+
+    def test_small_launch_checks_for_duplicates_of_its_own_size(self):
+        gateway = fake_gateway()
+        spec = {**launch_spec(), "ocpus": 2, "memory_gb": 12}
+        existing = NS(id="existing", shape=oci_a1.SHAPE, lifecycle_state="RUNNING",
+                      freeform_tags={}, shape_config=NS(ocpus=4, memory_in_gbs=24))
+        gateway._all_instances = Mock(side_effect=lambda: iter([existing]))
+        self.assertEqual(gateway.find_conflicts(spec, spec["task_id"]), [])
+        gateway.compute.launch_instance.return_value = NS(data=NS(id="new-instance"))
+        self.assertEqual(gateway.launch(spec, "retry-token"), "new-instance")
+        shape_config = gateway.compute.launch_instance.call_args.args[0].shape_config
+        self.assertEqual((shape_config.ocpus, shape_config.memory_in_gbs), (2, 12))
+        existing.shape_config = NS(ocpus=2, memory_in_gbs=12)
+        self.assertEqual(gateway.find_conflicts(spec, spec["task_id"]), ["existing"])
 
     def test_pagination_follows_next_page_even_when_first_page_is_empty(self):
         gateway = fake_gateway()
@@ -491,12 +692,11 @@ class LocalSafetyTests(unittest.TestCase):
             (path / "state.json").write_text("{}", encoding="utf-8")
             result = subprocess.run(["icacls.exe", str(path), "/verify"], capture_output=True, timeout=10)
             self.assertEqual(result.returncode, 0)
-            normalized = self._dacl_sddl(path).replace(sid, "<CURRENT_USER>")
-            self.assertIn(normalized, {"D:P(A;OICI;FA;;;<CURRENT_USER>)",
-                                       "D:PAI(A;OICI;FA;;;<CURRENT_USER>)"})
+            actual, expected = self._dacl_sddl(path, sid)
+            self.assertEqual(actual.replace("D:PAI(", "D:P(", 1), expected)
 
     @staticmethod
-    def _dacl_sddl(path):
+    def _dacl_sddl(path, sid):
         import ctypes
         from ctypes import wintypes
         advapi = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -506,22 +706,36 @@ class LocalSafetyTests(unittest.TestCase):
                                  ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
                                  ctypes.POINTER(ctypes.c_void_p)]
         get_security.restype = wintypes.DWORD
-        convert = advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW
-        convert.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+        from_sddl = advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW
+        from_sddl.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+        from_sddl.restype = wintypes.BOOL
+        to_sddl = advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW
+        to_sddl.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
                             ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
-        convert.restype = wintypes.BOOL
+        to_sddl.restype = wintypes.BOOL
         kernel.LocalFree.argtypes = [ctypes.c_void_p]
         kernel.LocalFree.restype = ctypes.c_void_p
-        descriptor, text = ctypes.c_void_p(), ctypes.c_void_p()
+
+        def render(descriptor):
+            text = ctypes.c_void_p()
+            if not to_sddl(descriptor, 1, 4, ctypes.byref(text), None):
+                raise AssertionError("cannot render test ACL")
+            try:
+                return ctypes.wstring_at(text)
+            finally:
+                kernel.LocalFree(text)
+
+        descriptor, expected = ctypes.c_void_p(), ctypes.c_void_p()
         if get_security(str(path), 1, 4, None, None, None, None, ctypes.byref(descriptor)):
             raise AssertionError("cannot inspect test ACL")
         try:
-            if not convert(descriptor, 1, 4, ctypes.byref(text), None):
-                raise AssertionError("cannot render test ACL")
-            return ctypes.wstring_at(text)
+            # Render the expected SID too because Windows can abbreviate built-in accounts.
+            if not from_sddl(f"D:P(A;OICI;FA;;;{sid})", 1, ctypes.byref(expected), None):
+                raise AssertionError("cannot render expected test ACL")
+            return render(descriptor), render(expected)
         finally:
-            if text:
-                kernel.LocalFree(text)
+            if expected:
+                kernel.LocalFree(expected)
             kernel.LocalFree(descriptor)
 
 

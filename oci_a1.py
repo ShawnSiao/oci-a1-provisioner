@@ -21,12 +21,21 @@ from math import ceil
 from pathlib import Path
 
 from a1_core import (Engine, Event, GuardError, ProviderError, StateError, StateStore,
-                     _error_detail, _fatal, _retry_event, new_state)
+                     _error_detail, _fatal, _out_of_capacity, _retry_event, new_state)
 
 DEFAULT_REGION = "ap-tokyo-1"
 DEFAULT_PROFILE = "TOKYO"
 BEIJING_TZ = timezone(timedelta(hours=8))
 SHAPE = "VM.Standard.A1.Flex"
+ORIGINAL_SIZE = (4, 24)
+CAPACITY_TARGET = (2, 12)
+LAUNCH_SIZES = {"4c24g": ORIGINAL_SIZE, "2c12g": CAPACITY_TARGET}
+CAPACITY_STATUS_TEXT = {
+    "AVAILABLE": "有容量",
+    "OUT_OF_HOST_CAPACITY": "无容量",
+    "HARDWARE_NOT_SUPPORTED": "硬件不支持",
+    "QUERY_FAILED": "查询失败",
+}
 DEFAULT_VCN_NAME = "tokyo-vcn"
 DEFAULT_SUBNET_NAME = "tokyo-public"
 TASK_TAG = "tokyo_a1_task"  # Keep recognizing instances from earlier tasks.
@@ -37,6 +46,14 @@ CONFIG_FILE = Path(__file__).resolve().parent / "config.json"
 
 class SetupError(GuardError):
     pass
+
+
+def _configure_console() -> None:
+    if os.name == "nt":
+        # Windows pipes can inherit a legacy code page that cannot encode the CLI messages.
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8")
 
 
 def _run_quiet(args: list[str], timeout: int = 30) -> subprocess.CompletedProcess:
@@ -59,14 +76,26 @@ def _current_sid() -> str:
 
 
 def ensure_local_dir() -> None:
-    if os.name != "nt":
-        raise SetupError("必须在 Windows 会话中运行")
+    ensure_private_dir(LOCAL_DIR)
+
+
+def ensure_private_dir(path: Path) -> None:
     try:
-        LOCAL_DIR.mkdir(mode=0o700)
+        path.mkdir(mode=0o700, parents=True)
     except FileExistsError:
-        if not LOCAL_DIR.is_dir() or LOCAL_DIR.is_symlink():
-            raise SetupError("本地状态目录无效")
-    _restrict_to_current_user(LOCAL_DIR, _current_sid())
+        pass
+    if path.is_symlink() or not path.is_dir():
+        raise SetupError("本地状态目录无效")
+    if os.name == "nt":
+        _restrict_to_current_user(path, _current_sid())
+    else:
+        if path.stat().st_uid != os.getuid():
+            raise SetupError("本地状态目录不属于当前用户")
+        path.chmod(0o700)
+
+
+def _ssh_program(name: str) -> str:
+    return name + (".exe" if os.name == "nt" else "")
 
 
 def _restrict_to_current_user(path: Path, sid: str) -> None:
@@ -161,12 +190,12 @@ def verify_ssh_pair(public_path: str, private_path: str) -> tuple[str, str, str]
         if "\n" in public or "\r" in public:
             raise SetupError("SSH 公钥文件必须只包含一条公钥")
         expected = _public_key_parts(public)
-        result = _run_quiet(["ssh-keygen.exe", "-y", "-P", "", "-f", str(private_file)])
+        result = _run_quiet([_ssh_program("ssh-keygen"), "-y", "-P", "", "-f", str(private_file)])
         if result.returncode == 0:
             if _public_key_parts(result.stdout.decode("utf-8")) != expected:
                 raise SetupError("SSH 公钥和私钥不匹配")
             return public, str(private_file), "file"
-        agent = _run_quiet(["ssh-add.exe", "-L"])
+        agent = _run_quiet([_ssh_program("ssh-add"), "-L"])
         if agent.returncode == 0:
             for line in agent.stdout.decode("utf-8").splitlines():
                 try:
@@ -179,7 +208,7 @@ def verify_ssh_pair(public_path: str, private_path: str) -> tuple[str, str, str]
         raise SetupError("无法在本机验证 SSH 密钥对") from exc
 
 
-def load_config(path: Path) -> dict:
+def _read_config(path: Path) -> dict:
     try:
         with path.open("r", encoding="utf-8") as f:
             cfg = json.load(f)
@@ -187,6 +216,18 @@ def load_config(path: Path) -> dict:
         raise SetupError("无法读取本地配置文件") from exc
     if not isinstance(cfg, dict):
         raise SetupError("配置文件格式无效")
+    return cfg
+
+
+def _config_text(cfg: dict, key: str, default: str) -> str:
+    value = cfg.get(key, default)
+    if not isinstance(value, str) or not value.strip():
+        raise SetupError(f"{key} 必须是非空字符串")
+    return value.strip()
+
+
+def load_config(path: Path) -> dict:
+    cfg = _read_config(path)
     for key in ("ssh_public_key_file", "ssh_private_key_file"):
         if not isinstance(cfg.get(key), str) or not cfg[key].strip():
             raise SetupError("配置文件缺少 SSH 密钥文件路径")
@@ -199,10 +240,7 @@ def load_config(path: Path) -> dict:
         ("oci_profile", DEFAULT_PROFILE), ("region", DEFAULT_REGION),
         ("vcn_name", DEFAULT_VCN_NAME), ("subnet_name", DEFAULT_SUBNET_NAME),
     ):
-        value = cfg.get(key, default)
-        if not isinstance(value, str) or not value.strip():
-            raise SetupError(f"{key} 必须是非空字符串")
-        cfg[key] = value.strip()
+        cfg[key] = _config_text(cfg, key, default)
     cfg["region"] = cfg["region"].lower()
     availability_domain = cfg.get("availability_domain", "")
     if not isinstance(availability_domain, str):
@@ -235,6 +273,20 @@ def _oracle_no_proxy() -> None:
         if ".oraclecloud.com" not in entries:
             entries.append(".oraclecloud.com")
         os.environ[key] = ",".join(entries)
+
+
+def _capacity_result(item) -> dict:
+    status = item.availability_status
+    if status not in {"AVAILABLE", "OUT_OF_HOST_CAPACITY", "HARDWARE_NOT_SUPPORTED"}:
+        status = "UNKNOWN"
+    count = item.available_count
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        count = None
+    return {"status": status, "available_count": count}
+
+
+def _spec_size(spec) -> tuple[int, int]:
+    return spec.get("ocpus", ORIGINAL_SIZE[0]), spec.get("memory_gb", ORIGINAL_SIZE[1])
 
 
 class OCIGateway:
@@ -310,18 +362,20 @@ class OCIGateway:
             subnet = self._call(self.network.get_subnet, spec["subnet_id"]).data
             if self._validate_subnet(subnet) != spec["ssh_source_cidr"]:
                 raise SetupError("SSH 来源规则发生变化")
+        size = _spec_size(spec)
         conflicts = []
         for instance in self._all_instances():
             tags = instance.freeform_tags or {}
             if tags.get(TASK_TAG) == task_id:
                 conflicts.append(instance.id)
                 continue
-            if instance.lifecycle_state == "TERMINATED" or instance.shape != SHAPE:
+            if (spec.get("allow_same_size") or instance.lifecycle_state == "TERMINATED"
+                    or instance.shape != SHAPE):
                 continue
             shape = instance.shape_config
             if shape is None or shape.ocpus is None or shape.memory_in_gbs is None:
                 raise SetupError("无法判断现有 A1 实例规格")
-            if float(shape.ocpus) == 4 and float(shape.memory_in_gbs) == 24:
+            if (float(shape.ocpus), float(shape.memory_in_gbs)) == size:
                 conflicts.append(instance.id)
         return conflicts
 
@@ -330,27 +384,36 @@ class OCIGateway:
                                 availability_domain=spec["ad_name"])
         return [x.id for x in instances if (x.freeform_tags or {}).get(TASK_TAG) == task_id]
 
-    def capacity_snapshot(self, spec):
-        """A point-in-time report; it does not reserve capacity."""
+    def capacity_snapshot(self, spec, *, size=None):
+        """Query one A1 configuration in the requested availability domain."""
         m = self.oci.core.models
+        size = _spec_size(spec) if size is None else size
+        ocpus, memory_gb = size
         shape = m.CreateCapacityReportShapeAvailabilityDetails(
             instance_shape=SHAPE,
-            instance_shape_config=m.CapacityReportInstanceShapeConfig(ocpus=4, memory_in_gbs=24))
+            instance_shape_config=m.CapacityReportInstanceShapeConfig(ocpus=ocpus, memory_in_gbs=memory_gb))
         details = m.CreateComputeCapacityReportDetails(
-            compartment_id=self.tenancy_id, availability_domain=spec["ad_name"],
-            shape_availabilities=[shape])
+            compartment_id=self.tenancy_id, availability_domain=spec["ad_name"], shape_availabilities=[shape])
         report = self._call(self.compute.create_compute_capacity_report, details).data
         items = report.shape_availabilities or []
         if len(items) != 1:
             raise SetupError("容量报告结果数量不符合预期")
-        status = items[0].availability_status
-        if status not in {"AVAILABLE", "OUT_OF_HOST_CAPACITY", "HARDWARE_NOT_SUPPORTED"}:
-            status = "UNKNOWN"
-        count = items[0].available_count
-        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-            count = None
+        item = items[0]
+        returned_shape = getattr(item, "instance_shape", None)
+        config = getattr(item, "instance_shape_config", None)
+        if (returned_shape and returned_shape != SHAPE
+                or config and (config.ocpus, config.memory_in_gbs) != size):
+            raise SetupError("容量报告规格不符合预期")
         return {"checked_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-                "status": status, "available_count": count}
+                **_capacity_result(item)}
+
+    def resize_instance(self, instance_id, etag, size=CAPACITY_TARGET):
+        m = self.oci.core.models
+        ocpus, memory_gb = size
+        details = m.UpdateInstanceDetails(
+            shape_config=m.UpdateInstanceShapeConfigDetails(ocpus=ocpus, memory_in_gbs=memory_gb),
+            update_operation_constraint="ALLOW_DOWNTIME")
+        return self._call(self.compute.update_instance, instance_id, details, if_match=etag)
 
     def _network_ids(self, vcn_name: str, subnet_name: str, ad_name: str):
         compartments = self._compartments()
@@ -415,10 +478,14 @@ class OCIGateway:
                 return image.id
         raise SetupError("没有找到匹配 A1 的 Ubuntu 24.04 ARM 官方镜像")
 
-    def _availability_domain(self, selection: str) -> str:
+    def availability_domains(self) -> list[str]:
         names = [ad.name for ad in self._pages(self.identity.list_availability_domains, self.tenancy_id)]
         if not names:
             raise SetupError("目标区域没有可查询的可用域")
+        return names
+
+    def _availability_domain(self, selection: str) -> str:
+        names = self.availability_domains()
         matches = names
         if selection:
             wanted = selection.upper()
@@ -442,17 +509,21 @@ class OCIGateway:
         if not any(shape.shape == SHAPE for shape in shapes):
             raise SetupError("所选可用域和镜像组合不支持 VM.Standard.A1.Flex")
         subnet_id, ssh_source_cidr = self._network_ids(cfg["vcn_name"], cfg["subnet_name"], ad_name)
+        ocpus, memory_gb = _spec_size(cfg)
+        display_name = "tokyo-a1" if self.region == DEFAULT_REGION else f"{self.region}-a1"
+        if (ocpus, memory_gb) != ORIGINAL_SIZE:
+            display_name += f"-{ocpus}c{memory_gb}g"
         spec = {
             "region": self.region, "oci_profile": self.profile,
             "tenancy_id": self.tenancy_id, "compartment_id": self.tenancy_id,
-            "ad_name": ad_name, "shape": SHAPE, "ocpus": 4, "memory_gb": 24,
+            "ad_name": ad_name, "shape": SHAPE, "ocpus": ocpus, "memory_gb": memory_gb,
             "boot_gb": 50, "subnet_id": subnet_id, "ssh_source_cidr": ssh_source_cidr,
             "image_id": image_id,
             "ssh_public_key": public_key,
             "ssh_public_key_file": str(Path(os.path.expanduser(cfg["ssh_public_key_file"])).resolve()),
             "ssh_private_key_file": str(Path(os.path.expanduser(cfg["ssh_private_key_file"])).resolve()),
             "ssh_identity_file": identity_file, "ssh_mode": ssh_mode,
-            "display_name": "tokyo-a1" if self.region == DEFAULT_REGION else f"{self.region}-a1",
+            "display_name": display_name,
             "task_id": task_id,
         }
         if self.find_conflicts(spec, task_id):
@@ -461,12 +532,16 @@ class OCIGateway:
 
     def launch(self, spec: dict, token: str):
         m = self.oci.core.models
+        ocpus, memory_gb = _spec_size(spec)
         details = m.LaunchInstanceDetails(
             compartment_id=spec["compartment_id"], availability_domain=spec["ad_name"],
             display_name=spec["display_name"], shape=SHAPE,
-            shape_config=m.LaunchInstanceShapeConfigDetails(ocpus=4, memory_in_gbs=24),
+            shape_config=m.LaunchInstanceShapeConfigDetails(ocpus=ocpus, memory_in_gbs=memory_gb),
             create_vnic_details=m.CreateVnicDetails(subnet_id=spec["subnet_id"], assign_public_ip=True),
-            source_details=m.InstanceSourceViaImageDetails(image_id=spec["image_id"], boot_volume_size_in_gbs=50),
+            source_details=m.InstanceSourceViaImageDetails(
+                image_id=spec["image_id"], boot_volume_size_in_gbs=spec["boot_gb"],
+                **({"boot_volume_vpus_per_gb": spec["boot_vpus"]} if "boot_vpus" in spec else {}),
+            ),
             metadata={"ssh_authorized_keys": spec["ssh_public_key"]},
             freeform_tags={TASK_TAG: spec["task_id"]}, capacity_reservation_id="",
         )
@@ -480,7 +555,7 @@ class OCIGateway:
         shape = instance.shape_config
         if (instance.lifecycle_state != "TERMINATED" or (instance.freeform_tags or {}).get(TASK_TAG) != task_id
                 or instance.availability_domain != spec["ad_name"] or instance.compartment_id != spec["compartment_id"]
-                or instance.shape != SHAPE or shape is None or shape.ocpus != 4 or shape.memory_in_gbs != 24):
+                or instance.shape != SHAPE or shape is None or (shape.ocpus, shape.memory_in_gbs) != _spec_size(spec)):
             return "not_retryable"
         work = [w for w in self._pages(self.work.list_work_requests, spec["compartment_id"], resource_id=instance_id)
                 if w.operation_type == "LaunchInstance"]
@@ -517,7 +592,7 @@ class OCIGateway:
         shape = instance.shape_config
         if ((instance.freeform_tags or {}).get(TASK_TAG) != spec["task_id"]
                 or instance.compartment_id != spec["compartment_id"] or instance.availability_domain != spec["ad_name"]
-                or instance.shape != SHAPE or shape is None or shape.ocpus != 4 or shape.memory_in_gbs != 24):
+                or instance.shape != SHAPE or shape is None or (shape.ocpus, shape.memory_in_gbs) != _spec_size(spec)):
             raise SetupError("停止的实例与任务不匹配")
         if instance.lifecycle_state in {"STARTING", "PROVISIONING", "RUNNING"}:
             return
@@ -544,14 +619,14 @@ class OCIGateway:
         shape = instance.shape_config
         if (instance.shape != SHAPE or instance.availability_domain != spec["ad_name"]
                 or instance.compartment_id != spec["compartment_id"] or shape is None
-                or shape.ocpus != 4 or shape.memory_in_gbs != 24):
+                or (shape.ocpus, shape.memory_in_gbs) != _spec_size(spec)):
             return "failed"
         boot_attachments = list(self._pages(self.compute.list_boot_volume_attachments,
                                           spec["ad_name"], spec["compartment_id"], instance_id=instance_id))
         boots = [x for x in boot_attachments if x.lifecycle_state == "ATTACHED"]
         if not boots:
             return "waiting"
-        if len(boots) != 1 or self._call(self.storage.get_boot_volume, boots[0].boot_volume_id).data.size_in_gbs != 50:
+        if len(boots) != 1 or self._call(self.storage.get_boot_volume, boots[0].boot_volume_id).data.size_in_gbs != spec["boot_gb"]:
             return "failed"
         attachments = self._pages(self.compute.list_vnic_attachments, spec["compartment_id"], instance_id=instance_id)
         for attachment in attachments:
@@ -562,15 +637,18 @@ class OCIGateway:
                 continue
             if vnic.subnet_id != spec["subnet_id"]:
                 return "failed"
+            if not spec.get("ssh_identity_file"):
+                return "ssh_unverified"
             return self._check_ssh(vnic.public_ip, spec["ssh_identity_file"])
         return "waiting"
 
     def _check_ssh(self, public_ip: str, private_file: str):
         try:
             ipaddress.IPv4Address(public_ip)
-            args = ["ssh.exe", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+            known_hosts = getattr(self, "known_hosts_path", LOCAL_DIR / "known_hosts")
+            args = [_ssh_program("ssh"), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
                     "-o", "ConnectTimeout=12", "-o", "StrictHostKeyChecking=accept-new",
-                    "-o", "HashKnownHosts=yes", "-o", f"UserKnownHostsFile={LOCAL_DIR / 'known_hosts'}",
+                    "-o", "HashKnownHosts=yes", "-o", f"UserKnownHostsFile={known_hosts}",
                     "-i", private_file, f"ubuntu@{public_ip}", "true"]
             return "ssh_ok" if _run_quiet(args, timeout=20).returncode == 0 else "ssh_failed"
         except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -580,9 +658,10 @@ class OCIGateway:
 class EmailNotifier:
     """Publish only to the verified, exclusive OCI email subscription."""
 
-    def __init__(self, gateway, path):
+    def __init__(self, gateway, path, *, size=ORIGINAL_SIZE):
         self.gateway = gateway
         self.path = Path(path)
+        self.ocpus, self.memory_gb = size
         self.client = gateway.oci.ons.NotificationDataPlaneClient(
             gateway.config, timeout=(10, 20), retry_strategy=gateway.no_retry)
 
@@ -680,9 +759,7 @@ class EmailNotifier:
         snapshot = attempt.get("capacity") if isinstance(attempt, dict) else None
         if not isinstance(snapshot, dict):
             return "容量快照：未记录。"
-        status = {"AVAILABLE": "有容量", "OUT_OF_HOST_CAPACITY": "无容量",
-                  "HARDWARE_NOT_SUPPORTED": "硬件不支持", "QUERY_FAILED": "查询失败"}.get(
-                      snapshot.get("status"), "未知")
+        status = CAPACITY_STATUS_TEXT.get(snapshot.get("status"), "未知")
         count = snapshot.get("available_count")
         count_text = str(count) if isinstance(count, int) and not isinstance(count, bool) and count >= 0 else "OCI 未提供"
         checked_at = snapshot.get("checked_at", "未知")
@@ -700,7 +777,7 @@ class EmailNotifier:
             ssh_result, "请在 OCI 控制台查看实例详情。")
         message = self.gateway.oci.ons.models.MessageDetails(
             title=f"OCI {self.gateway.region} A1 实例已运行",
-            body=f"{self.gateway.region} 实例已进入 RUNNING。创建请求规格为 A1 4 OCPU / 24 GB。\n"
+            body=f"{self.gateway.region} 实例已进入 RUNNING。创建请求规格为 A1 {self.ocpus} OCPU / {self.memory_gb} GB。\n"
                  + ssh_message + "\n" + self._capacity_text(data, task_id))
         self.gateway._call(self.client.publish_message, data["topic_id"], message)
         data["sent"] = True
@@ -716,7 +793,8 @@ class EmailNotifier:
         suffix = f"（{failure_detail}）" if failure_detail else ""
         message = self.gateway.oci.ons.models.MessageDetails(
             title=f"OCI {self.gateway.region} A1 创建失败或任务暂停",
-            body=f"{self.gateway.region} A1 4 OCPU / 24 GB 创建任务需要检查。" + reason + suffix + "。\n"
+            body=f"{self.gateway.region} A1 {self.ocpus} OCPU / {self.memory_gb} GB 创建任务需要检查。"
+                 + reason + suffix + "。\n"
                  + self._capacity_text(data, task_id) + "\n请在 OCI 控制台查看实例和工作请求。")
         self.gateway._call(self.client.publish_message, data["topic_id"], message)
         attempt["failure_sent"] = True
@@ -742,7 +820,8 @@ class KeepAwake:
 
 
 EVENTS = {
-    "out_of_capacity": "无容量，等待下一轮",
+    "create_started": "建机任务已启动或恢复",
+    "out_of_capacity": "OCI 主机容量不足，等待下一轮",
     "rate_limited": "OCI 限流，等待后再试",
     "unknown_result": "创建结果不明，保留原请求和令牌",
     "reconcile_retry": "暂时无法核对原请求，等待后重试",
@@ -773,7 +852,10 @@ EVENTS = {
     "instance_start_waiting": "启动请求已受理，等待实例状态变化",
     "instance_start_unverified": "实例启动状态无法安全确认，任务已暂停",
     "email_preflight_retry": "暂时无法核对邮件通知，等待后重试",
+    "email_preflight_failed": "邮件通知配置验证失败，任务已暂停",
     "email_retry": "创建结果通知尚未提交，稍后重试",
+    "running_notice_submitted": "实例运行通知已提交 OCI 邮件服务",
+    "result_notice_submitted": "任务结果通知已提交 OCI 邮件服务",
 }
 
 
@@ -792,16 +874,21 @@ def _detail_text(detail):
     return ""
 
 
-def _write_event(kind: str, detail=None):
+def _write_event(kind: str, detail=None, *, log_path: Path | None = None):
     message = _detail_text(detail)
     suffix = f"（{message}）" if message else ""
-    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {EVENTS.get(kind, '任务已暂停')}{suffix}", flush=True)
+    checked_at = datetime.now(BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{checked_at}] {EVENTS.get(kind, '任务已暂停')}{suffix}"
+    if log_path is not None:
+        with log_path.open("a", encoding="utf-8") as log:
+            log.write(line + "\n")
+    print(line, flush=True)
 
 
 def _wait_seconds(event: Event, now: datetime | None = None, *, region: str = DEFAULT_REGION) -> int:
     if event.rate_limited:
         return event.delay
-    if event.kind == "out_of_capacity" and region == DEFAULT_REGION:
+    if event.kind in {"out_of_capacity", "capacity_poll"} and region == DEFAULT_REGION:
         beijing = (now or datetime.now(timezone.utc)).astimezone(BEIJING_TZ)
         if beijing.hour == 3:
             shorter_wait = random.randint(120, 180)
@@ -810,12 +897,239 @@ def _wait_seconds(event: Event, now: datetime | None = None, *, region: str = DE
     return event.delay + (random.randint(0, 120) if event.delay >= 180 else 0)
 
 
+def _sample_capacity(gateway, ad_name, writer) -> tuple[Event, dict]:
+    wait = Event("capacity_poll", 180)
+    checked_at = datetime.now(BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    detail = ""
+    try:
+        result = gateway.capacity_snapshot({"ad_name": ad_name}, size=CAPACITY_TARGET)
+    except (ProviderError, SetupError, gateway.oci.exceptions.RequestException) as exc:
+        wait = _retry_event("capacity_poll", exc)
+        detail = _detail_text(_error_detail(exc))
+        result = {"status": "QUERY_FAILED", "available_count": None}
+    domain = ad_name.rsplit(":", 1)[-1]
+    ocpus, memory_gb = CAPACITY_TARGET
+    status, count = result["status"], result["available_count"]
+    writer.writerow((checked_at, gateway.profile, gateway.region, domain, SHAPE,
+                     ocpus, memory_gb, status, count, detail))
+    label = CAPACITY_STATUS_TEXT.get(status, "未知")
+    count_text = f"{count} 台" if count is not None else "台数未提供"
+    suffix = f"（{detail}）" if detail else f"（{count_text}）"
+    print(f"[{checked_at}] {gateway.region} {domain} {ocpus}C{memory_gb}G {label}{suffix}", flush=True)
+    return wait, result
+
+
+def _resize_target(gateway, target):
+    spec = target["spec"]
+    response = gateway._call(gateway.compute.get_instance, target["instance_id"])
+    instance = response.data
+    if (instance.id != target["instance_id"] or instance.shape != SHAPE
+            or instance.compartment_id != spec["compartment_id"]
+            or instance.availability_domain != spec["ad_name"]
+            or (target.get("require_task_tag", True)
+                and (instance.freeform_tags or {}).get(TASK_TAG) != target["task_id"])):
+        raise SetupError("OCI 实例与缩配目标不匹配")
+    config = instance.shape_config
+    valid_sizes = {tuple(target.get("original_size", ORIGINAL_SIZE)),
+                   tuple(target.get("target_size", CAPACITY_TARGET))}
+    if config is None or (config.ocpus, config.memory_in_gbs) not in valid_sizes:
+        raise SetupError("OCI 实例当前规格超出缩配范围")
+    size = (config.ocpus, config.memory_in_gbs)
+    return instance.lifecycle_state, size, response.headers.get("etag")
+
+
+def _read_resize_progress(path, task_id):
+    last = {}
+    try:
+        with path.open(encoding="utf-8") as log:
+            for line in log:
+                last = json.loads(line)
+                if not isinstance(last, dict) or last.get("task_id") != task_id or last.get("phase") not in {
+                    "pending", "retry", "paused", "done",
+                }:
+                    raise SetupError("缩配记录与当前任务不匹配")
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:
+        raise SetupError("无法读取缩配记录") from exc
+    return last
+
+
+def _write_resize_progress(path, task_id, phase, **fields):
+    row = {"checked_at": datetime.now(BEIJING_TZ).isoformat(timespec="seconds"),
+           "task_id": task_id, "phase": phase, **fields}
+    with path.open("a", encoding="utf-8") as log:
+        log.write(json.dumps(row, ensure_ascii=False) + "\n")
+        log.flush()
+        os.fsync(log.fileno())
+    return row
+
+
+def _verify_resize(gateway, target, path, progress):
+    task_id = target["task_id"]
+    original_size = tuple(target.get("original_size", ORIGINAL_SIZE))
+    target_size = tuple(target.get("target_size", CAPACITY_TARGET))
+    work_id = progress.get("work_request_id")
+    deadline = datetime.fromisoformat(progress["checked_at"]) + timedelta(minutes=15)
+    while datetime.now(timezone.utc) < deadline:
+        try:
+            lifecycle, size, _ = _resize_target(gateway, target)
+            if work_id:
+                request = gateway._call(gateway.work.get_work_request, work_id).data
+                if request.status in {"FAILED", "CANCELED"}:
+                    if request.status == "FAILED" and lifecycle == "RUNNING" and size == original_size:
+                        errors = gateway._pages(gateway.work.list_work_request_errors, work_id)
+                        if any(_out_of_capacity(ProviderError(None, error.code, error.message)) for error in errors):
+                            _write_resize_progress(path, task_id, "retry", reason="out_of_capacity")
+                            return None
+                    _write_resize_progress(path, task_id, "paused", reason="work_request_failed")
+                    return 1
+                work_complete = request.status == "SUCCEEDED"
+            else:
+                work_complete = True
+            if work_complete and lifecycle == "RUNNING" and size == target_size:
+                _write_resize_progress(path, task_id, "done", ocpus=size[0], memory_gb=size[1])
+                return 0
+        except SetupError as exc:
+            _write_resize_progress(path, task_id, "paused", reason="target_check_failed", error=_error_detail(exc))
+            return 1
+        except (ProviderError, gateway.oci.exceptions.RequestException) as exc:
+            time.sleep(_retry_event("resize_verify", exc, default_delay=10).delay)
+            continue
+        time.sleep(10)
+    _write_resize_progress(path, task_id, "paused", reason="verification_timeout")
+    return 1
+
+
+def _watch_resize(gateway, target, history, writer):
+    task_id = target["task_id"]
+    path = LOCAL_DIR / "resize.jsonl"
+    progress = _read_resize_progress(path, task_id)
+    if progress.get("phase") == "done":
+        return 0
+    if progress.get("phase") == "paused":
+        return 1
+    if progress.get("phase") == "pending":
+        outcome = _verify_resize(gateway, target, path, progress)
+        if outcome is not None:
+            return outcome
+    lifecycle, size, _ = _resize_target(gateway, target)
+    if lifecycle == "RUNNING" and size == CAPACITY_TARGET:
+        _write_resize_progress(path, task_id, "done", ocpus=size[0], memory_gb=size[1])
+        return 0
+    ad_name = target["spec"]["ad_name"]
+    while True:
+        wait, snapshot = _sample_capacity(gateway, ad_name, writer)
+        history.flush()
+        if snapshot["status"] != "AVAILABLE" or snapshot["available_count"] == 0:
+            time.sleep(_wait_seconds(wait, region=gateway.region))
+            continue
+        try:
+            lifecycle, size, etag = _resize_target(gateway, target)
+        except (ProviderError, gateway.oci.exceptions.RequestException) as exc:
+            if isinstance(exc, ProviderError) and _fatal(exc):
+                raise
+            time.sleep(_wait_seconds(_retry_event("capacity_poll", exc), region=gateway.region))
+            continue
+        if lifecycle != "RUNNING":
+            time.sleep(_wait_seconds(wait, region=gateway.region))
+            continue
+        if size == CAPACITY_TARGET:
+            _write_resize_progress(path, task_id, "done", ocpus=size[0], memory_gb=size[1])
+            return 0
+        if not etag:
+            raise SetupError("OCI 未提供实例版本，无法提交缩配")
+        _write_resize_progress(path, task_id, "pending")
+        try:
+            response = gateway.resize_instance(target["instance_id"], etag)
+        except ProviderError as exc:
+            detail = _error_detail(exc)
+            if _out_of_capacity(exc) or exc.status in {412, 429}:
+                _write_resize_progress(path, task_id, "retry", error=detail)
+                time.sleep(_wait_seconds(_retry_event("capacity_poll", exc), region=gateway.region))
+                continue
+            if _fatal(exc):
+                _write_resize_progress(path, task_id, "paused", reason="rejected", error=detail)
+                return 1
+            progress = _write_resize_progress(path, task_id, "pending", error=detail)
+        except Exception as exc:
+            progress = _write_resize_progress(path, task_id, "pending", error=_error_detail(exc))
+        else:
+            progress = _write_resize_progress(path, task_id, "pending",
+                                              work_request_id=response.headers.get("opc-work-request-id"))
+        outcome = _verify_resize(gateway, target, path, progress)
+        if outcome is not None:
+            return outcome
+        time.sleep(_wait_seconds(wait, region=gateway.region))
+
+
+def _run_capacity(config_path: Path | None, watch: bool, resize_state: Path | None = None,
+                  resize_instance_id: str | None = None) -> int:
+    target = None
+    if resize_state is not None:
+        target = StateStore(resize_state).load()
+        cfg = target["spec"]
+        if (target["phase"] != "done" or target.get("ever_running") is not True or cfg.get("shape") != SHAPE
+                or (cfg.get("ocpus"), cfg.get("memory_gb")) != ORIGINAL_SIZE):
+            raise SetupError("缩配需要已完成的 4C24G A1 创建任务状态")
+        if resize_instance_id is not None and target.get("instance_id") != resize_instance_id:
+            raise SetupError("指定的实例 OCID 与旧机创建任务不匹配")
+    else:
+        if config_path is None and CONFIG_FILE.exists():
+            config_path = CONFIG_FILE
+        cfg = _read_config(config_path) if config_path is not None else {}
+    profile = _config_text(cfg, "oci_profile", DEFAULT_PROFILE)
+    region = _config_text(cfg, "region", DEFAULT_REGION).lower()
+    ensure_local_dir()
+    with ProcessLock(LOCAL_DIR / "capacity.lock"):
+        gateway = OCIGateway(profile, region, check_subscription=True)
+        if target and (cfg.get("tenancy_id") != gateway.tenancy_id or cfg.get("region") != gateway.region):
+            raise SetupError("OCI 账号或区域与缩配任务不匹配")
+        with (LOCAL_DIR / "capacity.csv").open("a", encoding="utf-8", newline="") as history:
+            writer = csv.writer(history)
+            if history.tell() == 0:
+                writer.writerow(("checked_at", "oci_profile", "region", "availability_domain", "shape",
+                                 "ocpus", "memory_gb", "status", "available_count", "error"))
+            if target:
+                return _watch_resize(gateway, target, history, writer)
+            domains = gateway.availability_domains()
+            while True:
+                failed = False
+                for ad_name in domains:
+                    wait, result = _sample_capacity(gateway, ad_name, writer)
+                    failed = failed or result["status"] == "QUERY_FAILED"
+                    if wait.rate_limited:
+                        break
+                history.flush()
+                if not watch:
+                    return int(failed)
+                time.sleep(_wait_seconds(wait, region=gateway.region))
+
+
 def main(argv=None):
+    _configure_console()
     parser = argparse.ArgumentParser(
-        description="OCI A1 Provisioner 在选定区域创建一台 A1。prepare 只读检查，run 提交创建请求。")
-    parser.add_argument("command", choices=("prepare", "run", "status"))
-    parser.add_argument("--config", type=Path, default=CONFIG_FILE, help="prepare 读取的本机 JSON 配置")
+        description="OCI A1 Provisioner 在选定区域创建一台 A1 或查询容量。run 提交创建请求。")
+    parser.add_argument("command", choices=("prepare", "run", "status", "capacity"))
+    parser.add_argument("--config", type=Path, help="prepare 或 capacity 读取的本机 JSON 配置")
+    parser.add_argument("--size", choices=LAUNCH_SIZES, help="prepare 创建的规格，默认 4c24g")
+    parser.add_argument("--log", action="store_true", help="追加建机日志，仅用于 run")
+    parser.add_argument("--watch", action="store_true", help="按原重试频率持续查询，仅用于 capacity")
+    parser.add_argument("--resize-state", type=Path, help="绑定已完成的创建任务，有容量时原地缩配并允许重启")
+    parser.add_argument("--resize-instance-id", help="锁定旧机的 OCID，必须与 --resize-state 记录一致")
     args = parser.parse_args(argv)
+    if args.size is not None and args.command != "prepare":
+        parser.error("--size 仅在 prepare 时设置")
+    if args.log and args.command != "run":
+        parser.error("--log 仅用于 run")
+    if args.resize_state is not None and (args.command != "capacity" or not args.watch or args.config is not None):
+        parser.error("--resize-state 需要 capacity --watch，OCI 配置取自指定的创建任务")
+    if args.resize_instance_id is not None and args.resize_state is None:
+        parser.error("--resize-instance-id 需要 --resize-state")
+    if args.command == "capacity":
+        return _run_capacity(args.config, args.watch, args.resize_state, args.resize_instance_id)
+    if args.watch:
+        parser.error("--watch 仅用于 capacity")
     store = StateStore(STATE_FILE)
     if args.command == "status":
         if not STATE_FILE.exists():
@@ -839,7 +1153,8 @@ def main(argv=None):
         if args.command == "prepare":
             if STATE_FILE.exists():
                 raise SetupError("已有任务状态；不会覆盖或重新初始化")
-            cfg = load_config(args.config)
+            cfg = load_config(args.config or CONFIG_FILE)
+            cfg["ocpus"], cfg["memory_gb"] = LAUNCH_SIZES[args.size or "4c24g"]
             gateway = OCIGateway(cfg["oci_profile"], cfg["region"], check_subscription=True)
             task_id = str(uuid.uuid4())
             spec = gateway.prepare_spec(cfg, task_id)
@@ -854,13 +1169,23 @@ def main(argv=None):
         gateway = OCIGateway(spec.get("oci_profile", DEFAULT_PROFILE), region)
         if spec.get("tenancy_id") != gateway.tenancy_id:
             raise SetupError("当前 OCI 账户与已准备任务不一致")
-        notifier = EmailNotifier(gateway, LOCAL_DIR / "email.json")
+        size = _spec_size(spec)
+        notifier = EmailNotifier(gateway, LOCAL_DIR / "email.json", size=size)
+        log_path = LOCAL_DIR / "create.log" if args.log else None
+
+        def record_event(kind, detail=None):
+            _write_event(kind, detail, log_path=log_path)
+
+        if log_path is not None:
+            record_event("create_started")
+
         def on_running():
             current = store.load()
             if not current.get("ever_running", False):
                 current["ever_running"] = True
                 store.save(current)
-            notifier.publish(task_id=current["task_id"])
+            if size == ORIGINAL_SIZE:
+                notifier.publish(task_id=current["task_id"])
         def on_terminated():
             current = store.load()
             reason = ("实例运行后已终止" if current.get("ever_running", False)
@@ -875,15 +1200,17 @@ def main(argv=None):
                     try:
                         notifier.verify()
                         break
-                    except SetupError:
+                    except SetupError as exc:
+                        record_event("email_preflight_failed", _error_detail(exc))
                         raise
                     except ProviderError as exc:
                         if _fatal(exc):
+                            record_event("email_preflight_failed", _error_detail(exc))
                             raise
-                        _write_event("email_preflight_retry", _error_detail(exc))
+                        record_event("email_preflight_retry", _error_detail(exc))
                         time.sleep(_retry_event("email_preflight_retry", exc).delay)
                     except Exception as exc:
-                        _write_event("email_preflight_retry", _error_detail(exc))
+                        record_event("email_preflight_retry", _error_detail(exc))
                         time.sleep(180)
             while True:
                 state = store.load()
@@ -896,19 +1223,19 @@ def main(argv=None):
                             notifier.publish_failure(state["task_id"], "已受理的实例未通过检查")
                             break
                         except Exception as exc:
-                            _write_event("email_retry", _error_detail(exc))
+                            record_event("email_retry", _error_detail(exc))
                             time.sleep(_retry_event("email_retry", exc, default_delay=300).delay)
                 event = engine.step()
                 state = store.load()
-                _write_event(event.kind, state.get("last_error"))
+                record_event(event.kind, state.get("last_error"))
                 if state["phase"] == "done" and state.get("reason") in {"ssh_ok", "ssh_failed"}:
                     while True:
                         try:
                             notifier.publish(state["reason"], task_id=state["task_id"])
-                            print("实例运行通知已提交 OCI 邮件服务。", flush=True)
+                            record_event("running_notice_submitted")
                             break
                         except Exception as exc:
-                            _write_event("email_retry", _error_detail(exc))
+                            record_event("email_retry", _error_detail(exc))
                             time.sleep(_retry_event("email_retry", exc, default_delay=300).delay)
                     return 0 if state["reason"] == "ssh_ok" else 1
                 if event.kind in {"done", "halted", "existing_instance", "service_rejected",
@@ -921,10 +1248,10 @@ def main(argv=None):
                         while True:
                             try:
                                 notifier.publish_failure(state["task_id"], reason, state.get("last_error"))
-                                print("任务结果通知已提交 OCI 邮件服务。", flush=True)
+                                record_event("result_notice_submitted")
                                 break
                             except Exception as exc:
-                                _write_event("email_retry", _error_detail(exc))
+                                record_event("email_retry", _error_detail(exc))
                                 time.sleep(_retry_event("email_retry", exc, default_delay=300).delay)
                     return 0 if event.kind == "done" else 1
                 if event.delay:
