@@ -34,6 +34,7 @@ class NotificationTests(unittest.TestCase):
         self.notifier.gateway = self.gateway
         self.notifier.path = self.path
         self.notifier.client = self.client
+        self.notifier.ocpus, self.notifier.memory_gb = oci_a1.ORIGINAL_SIZE
 
     def test_only_exclusive_active_expected_subscriber_is_accepted(self):
         self.assertFalse(self.notifier.verify()["sent"])
@@ -166,7 +167,12 @@ class NotificationTests(unittest.TestCase):
                 patch.object(oci_a1, "ensure_local_dir"), patch.object(oci_a1, "OCIGateway", return_value=fake), \
                 patch.object(oci_a1, "EmailNotifier", return_value=self.notifier), patch.object(oci_a1, "KeepAwake"), \
                 patch.object(oci_a1.time, "sleep"), patch("sys.stdout", new_callable=io.StringIO):
-            self.assertEqual(oci_a1.main(["run"]), 0)
+            self.assertEqual(oci_a1.main(["run", "--log"]), 0)
+        log = (self.root / "create.log").read_text(encoding="utf-8").splitlines()
+        self.assertTrue(all(line.startswith("[") for line in log))
+        self.assertTrue(any("主机容量不足" in line and "HTTP 500，InternalError" in line for line in log))
+        self.assertTrue(any("实例正在运行，SSH 验证通过" in line for line in log))
+        self.assertIn("实例运行通知已提交 OCI 邮件服务", log[-1])
         self.assertEqual(len(fake.launches), 3)
         self.assertEqual(fake.termination_checks, 2)
         self.assertEqual(fake.capacity_calls, 2)
@@ -251,6 +257,34 @@ class NotificationTests(unittest.TestCase):
             self.assertEqual(oci_a1.main(["run"]), 0)
         self.assertEqual(notifier.publish.call_count, 2)
         gateway.launch.assert_not_called()
+
+    def test_small_instance_success_mail_follows_instance_checks(self):
+        spec = {"region": "ap-osaka-1", "tenancy_id": "fake-tenancy", "task_id": "fake-task",
+                "ocpus": 2, "memory_gb": 12}
+        state_file = self.root / "state.json"
+        state = new_state(spec, "fake-task")
+        state.update(phase="created", instance_id="fake-instance")
+        StateStore(state_file).save(state)
+        self.notifier.ocpus, self.notifier.memory_gb = oci_a1.CAPACITY_TARGET
+        self.gateway.capacity_snapshot = Mock(return_value={
+            "checked_at": "2026-11-30T11:00:00+08:00", "status": "AVAILABLE", "available_count": None})
+        self.gateway.launch = Mock()
+
+        def observe(_spec, _instance_id):
+            self.gateway.on_running()
+            self.client.publish_message.assert_not_called()
+            return "ssh_ok"
+
+        self.gateway.observe = observe
+        with patch.object(oci_a1, "LOCAL_DIR", self.root), patch.object(oci_a1, "STATE_FILE", state_file), \
+                patch.object(oci_a1, "ensure_local_dir"), patch.object(oci_a1, "OCIGateway", return_value=self.gateway), \
+                patch.object(oci_a1, "EmailNotifier", return_value=self.notifier) as make_notifier, \
+                patch.object(oci_a1, "KeepAwake"), patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(oci_a1.main(["run"]), 0)
+        make_notifier.assert_called_once_with(self.gateway, self.root / "email.json", size=(2, 12))
+        self.gateway.launch.assert_not_called()
+        self.client.publish_message.assert_called_once()
+        self.assertIn("2 OCPU / 12 GB", self.client.publish_message.call_args.args[1].body)
 
     @unittest.skipUnless(oci_a1.os.name == "nt", "Windows sleep prevention")
     def test_sleep_prevention_is_released_when_the_task_exits(self):

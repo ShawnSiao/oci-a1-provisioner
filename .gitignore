@@ -1,6 +1,8 @@
 /.local/
 /config.json
 /.venv/
+/build/
+/*.egg-info/
 .oci/
 __pycache__/
 *.pyc

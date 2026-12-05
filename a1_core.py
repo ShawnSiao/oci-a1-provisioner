@@ -170,12 +170,14 @@ class Engine:
         now: Callable[[], datetime] | None = None,
         token_factory: Callable[[], str] | None = None,
         task_id_factory: Callable[[], str] | None = None,
+        authorize: Callable[[dict[str, Any], bool], None] | None = None,
     ):
         self.store = store
         self.provider = provider
         self.now = now or (lambda: datetime.now(timezone.utc))
         self.token_factory = token_factory or (lambda: str(uuid.uuid4()))
         self.task_id_factory = task_id_factory or (lambda: str(uuid.uuid4()))
+        self.authorize = authorize
 
     def _halt(self, state: dict[str, Any], reason: str, exc: Exception | None = None) -> Event:
         state["phase"] = "halted"
@@ -197,6 +199,15 @@ class Engine:
         return Event("created")
 
     def _try_launch(self, state: dict[str, Any], *, fresh: bool) -> Event:
+        if self.authorize is not None:
+            try:
+                self.authorize(state["spec"], True)
+            except GuardError:
+                if fresh:
+                    state["phase"] = "ready"
+                    state["pending"] = None
+                    self.store.save(state)
+                return Event("authorization_required")
         try:
             instance_id = self.provider.launch(state["spec"], state["pending"]["token"])
         except ProviderError as exc:
@@ -264,6 +275,11 @@ class Engine:
     def _start_stopped_instance(self, state: dict[str, Any]) -> Event:
         if state.get("ever_running", False):
             return self._halt(state, "instance_start_unverified")
+        if self.authorize is not None:
+            try:
+                self.authorize(state["spec"], False)
+            except GuardError:
+                return Event("authorization_required")
         pending = state.get("start_pending")
         if pending is None:
             now = self.now()
@@ -345,7 +361,7 @@ class Engine:
                 return self._start_stopped_instance(state)
             if observation == "failed":
                 return self._halt(state, "instance_failed")
-            if observation not in {"ssh_ok", "ssh_failed"}:
+            if observation not in {"ssh_ok", "ssh_failed", "ssh_unverified"}:
                 return self._halt(state, "instance_check_failed")
             state["phase"] = "done"
             state["reason"] = observation
