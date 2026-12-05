@@ -13,7 +13,7 @@ Agent 与手动操作使用同一个 `oci-a1`。执行机器需要已有 OCI API
 - 只查询库存时使用 `oci-a1 capacity --region REGION --json`。持续轮询需要 `--watch`。
 - 建机使用 `oci-a1 prepare ... --json`。缩配使用 `oci-a1 resize --instance-id INSTANCE_OCID ... --json`。
 - 把任务编号、账号、目标区域、规格、网络变动和重启影响交给用户核对。取得该任务的明确执行授权后，使用 `oci-a1 run --task-id TASK_ID --json`。仅在同一任务授权包含等待库存时加 `--watch`。
-- 读取 `status`、`task_id`、`missing_fields`、`checks`、`result`、`paths`。用 `status --task-id TASK_ID --json` 获取后续状态。一条输出代表一个状态，持续轮询使用逐行 JSON。
+- 读取 `status`、`task_id`、`missing_fields`、`checks`、`result`、`paths`。用 `status --task-id TASK_ID --json` 获取后续状态。一条输出代表一个状态，持续轮询使用逐行 JSON。paths.attempts 指向按北京时间追加的执行记录。
 - `needs_input` 和 `billing_blocked` 需要完成缺项核对再继续。保持原任务编号续跑。同规格实例和计量空档都纳入额度判断，缺少证据时保留预检。
 
 建机和缩配的命令、可选参数及额度依据格式见 [README](README.md)。

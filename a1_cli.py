@@ -9,7 +9,6 @@ import hashlib
 import json
 import os
 import re
-import sys
 import tempfile
 import time
 import uuid
@@ -21,9 +20,9 @@ import oci
 
 import a1_billing as billing
 import a1_network as network
-from a1_core import Engine, Event, GuardError, ProviderError, StateError, StateStore, _error_detail, _fatal, _out_of_capacity, _retry_event, new_state, spec_digest
-from oci_a1 import (BEIJING_TZ, CAPACITY_TARGET, LOCAL_DIR as LEGACY_DIR, SHAPE, EmailNotifier,
-                    OCIGateway, ProcessLock, SetupError, _public_key_parts, _read_config,
+from a1_core import Engine, Event, ProviderError, StateError, StateStore, _error_detail, _fatal, _out_of_capacity, _retry_event, new_state, spec_digest
+from oci_a1 import (BEIJING_TZ, CAPACITY_TARGET, SHAPE, EmailNotifier,
+                    OCIGateway, ProcessLock, SetupError, _configure_console, _public_key_parts, _read_config,
                     _read_resize_progress, _resize_target, _verify_resize, _wait_seconds,
                     _write_resize_progress, ensure_private_dir, verify_ssh_pair)
 
@@ -117,7 +116,7 @@ class Output:
         row = {"status": status, "task_id": task_id, "checks": checks or {},
                "missing_fields": list(missing), "result": result or {}, "paths": paths or {}}
         if self.structured:
-            print(json.dumps(row, ensure_ascii=False, default=str), flush=True)
+            print(json.dumps(row, default=str), flush=True)
         else:
             print(status + (f"  {task_id}" if task_id else ""), flush=True)
             for key, value in (("结果", result), ("核对", checks), ("缺项", missing), ("文件", paths)):
@@ -125,9 +124,17 @@ class Output:
                     print(f"  {key}  {json.dumps(value, ensure_ascii=False, default=str)}", flush=True)
 
     def progress(self, directory, status, **fields):
-        save(directory / "progress.json", {"status": status, "checks": fields.get("checks"),
-                                           "result": fields.get("result"),
-                                           "updated_at": datetime.now(timezone.utc).isoformat()})
+        now = datetime.now(timezone.utc)
+        log = directory / "attempts.jsonl"
+        paths = {**(fields.get("paths") or {}), "attempts": str(log)}
+        record = {"status": status, "task_id": fields.get("task_id"), "checks": fields.get("checks"),
+                  "result": fields.get("result"), "paths": paths,
+                  "checked_at": now.astimezone(BEIJING_TZ).isoformat(timespec="seconds"),
+                  "checked_at_utc": now.isoformat(timespec="seconds")}
+        with log.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        save(directory / "progress.json", record)
+        fields["paths"] = paths
         self.emit(status, **fields)
 
 
@@ -590,6 +597,8 @@ def run_create(root, directory, plan, session, args, cfg, out):
     tenant_lock = hashlib.sha256(g.tenancy_id.encode()).hexdigest()[:24]
     capacity_rows = []
     while True:
+        error = None
+        stepped = False
         with ProcessLock(root / f"tenant-{tenant_lock}.lock"):
             old = store.load() if store.path.exists() else None
             if old is None or old["phase"] == "ready":
@@ -614,18 +623,25 @@ def run_create(root, directory, plan, session, args, cfg, out):
                         current = store.load()["spec"]
                         network.provision_network(g, current, {}, lambda _: None)
                         event = engine.step()
+                        stepped = True
                     except network.NetworkPending:
                         event = Event("waiting_network", 20)
                     except billing.BillingError as exc:
                         reason = str(exc)
                         event = Event("authorization_required")
                     except (ProviderError, g.oci.exceptions.RequestException) as exc:
+                        error = _error_detail(exc)
                         if isinstance(exc, ProviderError) and _fatal(exc):
-                            raise
+                            out.progress(directory, "oci_error", task_id=task, result={"error": error})
+                            return 2
                         event = _retry_event("network_or_preflight_retry", exc)
             else:
+                capacity_rows = []
                 event = engine.step()
+                stepped = True
         snapshot = store.load() if store.path.exists() else None
+        if stepped and snapshot:
+            error = snapshot.get("last_error")
         if event.kind == "authorization_required":
             out.progress(directory, "billing_blocked", task_id=task, checks=checks,
                          result={"reason": reason}, paths={"plan": str(directory / "plan.json")})
@@ -634,16 +650,21 @@ def run_create(root, directory, plan, session, args, cfg, out):
             status = snapshot["phase"]
             result = {"instance_id": snapshot.get("instance_id"), "reason": snapshot.get("reason"),
                       "size": compact_size((spec["ocpus"], spec["memory_gb"]))}
+            if error:
+                result["error"] = error
             if notifier and status == "done":
                 try:
-                    result["email"] = notifier.publish(snapshot["reason"], task_id=snapshot["task_id"])
+                    notifier.publish(snapshot["reason"], task_id=snapshot["task_id"])
+                    result["email"] = "submitted"
                 except (SetupError, ProviderError, g.oci.exceptions.RequestException):
                     result["email"] = "notification_unverified"
             out.progress(directory, status, task_id=task, checks=checks, result=result)
             return 0 if status == "done" else 2
-        out.progress(directory, event.kind, task_id=task, checks=checks,
-                     result={"instance_id": snapshot.get("instance_id") if snapshot else None,
-                             "retry_after_seconds": event.delay, "capacity": capacity_rows})
+        result = {"instance_id": snapshot.get("instance_id") if snapshot else None,
+                  "retry_after_seconds": event.delay, "capacity": capacity_rows}
+        if error:
+            result["error"] = error
+        out.progress(directory, event.kind, task_id=task, checks=checks, result=result)
         if not args.watch:
             return 0
         time.sleep(_wait_seconds(event, region=g.region) if event.delay else 1)
@@ -703,8 +724,10 @@ def run_resize(directory, plan, session, args, out):
                                                   work_request_id=response.headers.get("opc-work-request-id"))
         state = progress.get("phase") if available(row) else (
             "capacity_query_retry" if row["status"] == "QUERY_FAILED" else "waiting_capacity")
-        out.progress(directory, state, task_id=task, result={"capacity": row, "instance_id": plan["instance_id"]},
-                     paths={"resize_log": str(path)})
+        result = {"capacity": row, "instance_id": plan["instance_id"]}
+        if state == "retry" and progress.get("error"):
+            result["error"] = progress["error"]
+        out.progress(directory, state, task_id=task, result=result, paths={"resize_log": str(path)})
         if not args.watch:
             return 0
         if progress.get("phase") != "pending":
@@ -724,6 +747,7 @@ def run_command(root, args, cfg, out):
 
 
 def main(argv=None):
+    _configure_console()
     args = build_parser().parse_args(argv)
     out = Output(args.json)
     try:
@@ -751,11 +775,12 @@ def main(argv=None):
                 result.update(reason=progress.get("reason"))
             progress_path = directory / "progress.json"
             progress = _read_config(progress_path) if progress_path.exists() else {}
-            if reason not in {"done", "halted", "paused"} and progress.get("status"):
-                reason = progress["status"]
+            status = progress.get("status")
+            if status and (status == reason or reason not in {"done", "halted", "paused"}):
+                reason = status
                 result.update(progress.get("result") or {})
             out.emit(reason or "prepared", task_id=args.task_id, result=result, checks=progress.get("checks"),
-                     paths={"plan": str(directory / "plan.json")})
+                     paths={"plan": str(directory / "plan.json"), **(progress.get("paths") or {})})
             return 0
         if args.command == "run":
             return run_command(root, args, cfg, out)

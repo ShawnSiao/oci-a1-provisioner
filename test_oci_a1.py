@@ -692,12 +692,11 @@ class LocalSafetyTests(unittest.TestCase):
             (path / "state.json").write_text("{}", encoding="utf-8")
             result = subprocess.run(["icacls.exe", str(path), "/verify"], capture_output=True, timeout=10)
             self.assertEqual(result.returncode, 0)
-            normalized = self._dacl_sddl(path).replace(sid, "<CURRENT_USER>")
-            self.assertIn(normalized, {"D:P(A;OICI;FA;;;<CURRENT_USER>)",
-                                       "D:PAI(A;OICI;FA;;;<CURRENT_USER>)"})
+            actual, expected = self._dacl_sddl(path, sid)
+            self.assertEqual(actual.replace("D:PAI(", "D:P(", 1), expected)
 
     @staticmethod
-    def _dacl_sddl(path):
+    def _dacl_sddl(path, sid):
         import ctypes
         from ctypes import wintypes
         advapi = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -707,22 +706,36 @@ class LocalSafetyTests(unittest.TestCase):
                                  ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
                                  ctypes.POINTER(ctypes.c_void_p)]
         get_security.restype = wintypes.DWORD
-        convert = advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW
-        convert.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+        from_sddl = advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW
+        from_sddl.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+        from_sddl.restype = wintypes.BOOL
+        to_sddl = advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW
+        to_sddl.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
                             ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
-        convert.restype = wintypes.BOOL
+        to_sddl.restype = wintypes.BOOL
         kernel.LocalFree.argtypes = [ctypes.c_void_p]
         kernel.LocalFree.restype = ctypes.c_void_p
-        descriptor, text = ctypes.c_void_p(), ctypes.c_void_p()
+
+        def render(descriptor):
+            text = ctypes.c_void_p()
+            if not to_sddl(descriptor, 1, 4, ctypes.byref(text), None):
+                raise AssertionError("cannot render test ACL")
+            try:
+                return ctypes.wstring_at(text)
+            finally:
+                kernel.LocalFree(text)
+
+        descriptor, expected = ctypes.c_void_p(), ctypes.c_void_p()
         if get_security(str(path), 1, 4, None, None, None, None, ctypes.byref(descriptor)):
             raise AssertionError("cannot inspect test ACL")
         try:
-            if not convert(descriptor, 1, 4, ctypes.byref(text), None):
-                raise AssertionError("cannot render test ACL")
-            return ctypes.wstring_at(text)
+            # Render the expected SID too because Windows can abbreviate built-in accounts.
+            if not from_sddl(f"D:P(A;OICI;FA;;;{sid})", 1, ctypes.byref(expected), None):
+                raise AssertionError("cannot render expected test ACL")
+            return render(descriptor), render(expected)
         finally:
-            if text:
-                kernel.LocalFree(text)
+            if expected:
+                kernel.LocalFree(expected)
             kernel.LocalFree(descriptor)
 
 

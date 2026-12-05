@@ -48,6 +48,14 @@ class SetupError(GuardError):
     pass
 
 
+def _configure_console() -> None:
+    if os.name == "nt":
+        # Windows pipes can inherit a legacy code page that cannot encode the CLI messages.
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8")
+
+
 def _run_quiet(args: list[str], timeout: int = 30) -> subprocess.CompletedProcess:
     return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           timeout=timeout, check=False)
@@ -1099,6 +1107,7 @@ def _run_capacity(config_path: Path | None, watch: bool, resize_state: Path | No
 
 
 def main(argv=None):
+    _configure_console()
     parser = argparse.ArgumentParser(
         description="OCI A1 Provisioner 在选定区域创建一台 A1 或查询容量。run 提交创建请求。")
     parser.add_argument("command", choices=("prepare", "run", "status", "capacity"))

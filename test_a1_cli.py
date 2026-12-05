@@ -141,6 +141,13 @@ class CreateTests(Workbench):
             self.assertEqual(cli.run_create(self.root, directory, plan, self.session, args, {}, self.output), 0)
         self.g.launch.assert_called_once()
         self.assertEqual(self.rows()[-1]["result"]["reason"], "ssh_unverified")
+        attempts_path = Path(self.rows()[-1]["paths"]["attempts"])
+        attempts = [json.loads(line) for line in attempts_path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([row["status"] for row in attempts], ["unknown_result", "created", "done"])
+        self.assertEqual(attempts[0]["result"]["error"]["type"], "TimeoutError")
+        self.assertEqual(datetime.fromisoformat(attempts[0]["checked_at"]).utcoffset(), timedelta(hours=8))
+        self.assertEqual(cli.main(["status", "--data-dir", str(self.root), "--task-id", plan["task_id"], "--json"]), 0)
+        self.assertEqual(self.rows()[-1]["paths"]["attempts"], str(attempts_path))
 
     def test_pending_sibling_prevents_second_unsettled_launch(self):
         first, plan = self.create()
